@@ -1,7 +1,7 @@
 //! Non-blocking receiver for the firmware update protocol.
 //! Hardware operations are requested as actions and completed explicitly.
 use crate::crc::{stm32_crc_bytes, Stm32Crc};
-use crate::protocol::{CanFrame, ReceivingResponse, TransmittingCommand};
+use crate::protocol::{Payload, ReceivingResponse, TransmittingCommand};
 use crate::{BLOCK_SIZE, FLASH_ERASE_TIMEOUT_MS, PROTOCOL_TIMEOUT_MS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,7 +11,7 @@ use crate::{BLOCK_SIZE, FLASH_ERASE_TIMEOUT_MS, PROTOCOL_TIMEOUT_MS};
 /// asynchronous from the protocol perspective and require a later
 /// [`ReceivingDevice::flash_completed`] call.
 pub enum ReceivingAction {
-    SendFrame(CanFrame),
+    SendPayload(Payload),
     EraseFlash {
         image_size: u32,
     },
@@ -31,7 +31,7 @@ pub enum ReceivingAction {
 /// Failures reported by the receiver state machine.
 pub enum ReceivingError {
     Busy,
-    InvalidFrame,
+    InvalidPayload,
     InvalidImageSize,
     UnexpectedCommand,
     Timeout,
@@ -56,13 +56,11 @@ pub enum State {
 
 /// Non-blocking firmware receiver, independent of flash and CAN drivers.
 ///
-/// Incoming frames are handled by [`Self::on_frame`]. The host executes
+/// Incoming frames are handled by [`Self::on_payload`]. The host executes
 /// actions returned by [`Self::next_action`] and acknowledges completed
 /// flash operations with [`Self::flash_completed`].
 pub struct ReceivingDevice {
     uuid: u32,
-    transmitting_id: u32,
-    receiving_id: u32,
     state: State,
     deadline: u32,
     image_size: u32,
@@ -79,12 +77,10 @@ pub struct ReceivingDevice {
 }
 
 impl ReceivingDevice {
-    /// Creates an idle receiver for a device UUID and two CAN identifiers.
-    pub const fn new(uuid: u32, transmitting_id: u32, receiving_id: u32) -> Self {
+    /// Creates an idle receiver for a device UUID.
+    pub const fn new(uuid: u32) -> Self {
         Self {
             uuid,
-            transmitting_id,
-            receiving_id,
             state: State::Idle,
             deadline: 0,
             image_size: 0,
@@ -127,9 +123,7 @@ impl ReceivingDevice {
         Ok(())
     }
     fn response(&mut self, response: ReceivingResponse) -> Result<(), ReceivingError> {
-        self.emit(ReceivingAction::SendFrame(
-            response.encode(self.receiving_id, self.uuid),
-        ))
+        self.emit(ReceivingAction::SendPayload(response.encode(self.uuid)))
     }
     fn arm(&mut self, now: u32) {
         self.deadline = now.wrapping_add(PROTOCOL_TIMEOUT_MS);
@@ -155,15 +149,14 @@ impl ReceivingDevice {
     }
     /// Consumes one incoming command and requests any resulting action.
     ///
-    /// The command CAN ID and addressed UUID are checked by the protocol.
-    pub fn on_frame(&mut self, frame: CanFrame, now: u32) -> Result<(), ReceivingError> {
-        if frame.id != self.transmitting_id {
-            return Ok(());
-        }
+    /// The application must filter CAN identifiers before calling this method.
+    /// The addressed UUID is checked by the protocol.
+    pub fn on_payload(&mut self, frame: Payload, now: u32) -> Result<(), ReceivingError> {
         if self.pending.is_some() {
             return Err(ReceivingError::Busy);
         }
-        let cmd = TransmittingCommand::decode(&frame).map_err(|_| ReceivingError::InvalidFrame)?;
+        let cmd =
+            TransmittingCommand::decode(&frame).map_err(|_| ReceivingError::InvalidPayload)?;
         match (self.state, cmd) {
             (
                 State::Idle | State::Failed | State::Finished,
@@ -329,17 +322,17 @@ impl ReceivingDevice {
 mod tests {
     use super::*;
     fn command(u: &mut ReceivingDevice, c: TransmittingCommand, now: u32) {
-        u.on_frame(c.encode(0x100).unwrap(), now).unwrap();
+        u.on_payload(c.encode().unwrap(), now).unwrap();
     }
     fn reply(u: &mut ReceivingDevice, r: ReceivingResponse) {
         assert_eq!(
             u.next_action(),
-            Some(ReceivingAction::SendFrame(r.encode(0x101, 42)))
+            Some(ReceivingAction::SendPayload(r.encode(42)))
         );
     }
     #[test]
     fn initialization_order_and_timeout() {
-        let mut u = ReceivingDevice::new(42, 0x100, 0x101);
+        let mut u = ReceivingDevice::new(42);
         command(
             &mut u,
             TransmittingCommand::UpdateInit {
@@ -364,7 +357,7 @@ mod tests {
     }
     #[test]
     fn complete_short_image() {
-        let mut u = ReceivingDevice::new(42, 0x100, 0x101);
+        let mut u = ReceivingDevice::new(42);
         let bytes = [1u8, 2, 3, 4];
         command(
             &mut u,
@@ -427,7 +420,7 @@ mod tests {
     }
     #[test]
     fn unaligned_image_length_uses_ff_padding_for_crc() {
-        let mut u = ReceivingDevice::new(42, 0x100, 0x101);
+        let mut u = ReceivingDevice::new(42);
         let bytes = [1u8, 2, 3];
         let padded = [1u8, 2, 3, 0xFF];
         let crc = stm32_crc_bytes(&padded).unwrap();
@@ -481,7 +474,7 @@ mod tests {
 
     #[test]
     fn crc_failure_allows_retry() {
-        let mut u = ReceivingDevice::new(42, 0x100, 0x101);
+        let mut u = ReceivingDevice::new(42);
         command(
             &mut u,
             TransmittingCommand::UpdateInit {

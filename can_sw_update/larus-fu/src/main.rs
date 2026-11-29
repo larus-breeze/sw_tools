@@ -1,5 +1,11 @@
 //! Linux SocketCAN command-line firmware uploader.
-use can_update::{CanFrame, FirmwareSource, TransmittingDevice, TransmittingState};
+
+struct CanFrame {
+    id: u32,
+    len: u8,
+    data: [u8; 8],
+}
+use can_update::{FirmwareSource, TransmittingDevice, TransmittingState};
 use std::{
     env,
     error::Error,
@@ -20,6 +26,7 @@ const CAN_RTR_FLAG: u32 = 0x4000_0000;
 const CAN_ERR_FLAG: u32 = 0x2000_0000;
 const CAN_SFF_MASK: u32 = 0x7ff;
 const CAN_EFF_MASK: u32 = 0x1fff_ffff;
+const TRANSMITTING_ID: u32 = 0x07f3; // config device, Generic ID 0x03 Transfer Binary Data
 
 #[repr(C)]
 struct SockAddrCan {
@@ -189,8 +196,8 @@ fn number(s: &str) -> Result<u32, Box<dyn Error>> {
     )
 }
 fn usage() -> &'static str {
-    "Usage: larus-can-upload --interface can0 --transmitting-id 0x100 --receiving-id 0x101 --uuid 0x12345678 firmware.bin\n\
-     IDs and UUID accept decimal or 0x-prefixed hexadecimal. Firmware size max 16777215."
+    "Usage: larus-fu --interface can0 --receiving-id 0x101 --uuid 0x12345678 firmware.bin\n\
+     ID and UUID accept decimal or 0x-prefixed hexadecimal. Firmware size max 16777215."
 }
 fn main() {
     if let Err(e) = run() {
@@ -200,8 +207,8 @@ fn main() {
 }
 fn run() -> Result<(), Box<dyn Error>> {
     let mut interface = None;
-    let mut transmitting_id = None;
     let mut receiving_id = None;
+    let transmitting_id = Some(TRANSMITTING_ID);
     let mut uuid = None;
     let mut path = None;
     let mut args = env::args().skip(1);
@@ -212,9 +219,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return Ok(());
             }
             "--interface" => interface = Some(args.next().ok_or("Missing interface")?),
-            "--transmitting-id" => {
-                transmitting_id = Some(number(&args.next().ok_or("Missing transmitting ID")?)?)
-            }
             "--receiving-id" => {
                 receiving_id = Some(number(&args.next().ok_or("Missing receiving ID")?)?)
             }
@@ -240,7 +244,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err("Firmware must be nonempty and <= 16777215 bytes".into());
     }
     let mut source = FileSource(file);
-    let mut transmitting = TransmittingDevice::new(transmitting_id, receiving_id);
+    let mut transmitting = TransmittingDevice::new();
     transmitting
         .start(&mut source, uuid, size as u32)
         .map_err(|e| format!("Firmware preparation: {e:?}"))?;
@@ -272,20 +276,31 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
         }
-        if let Some(frame) = transmitting
-            .next_frame()
+        if let Some(payload) = transmitting
+            .next_payload()
             .map_err(|e| format!("Next frame: {e:?}"))?
         {
-            socket.send(frame)?;
+            socket.send(CanFrame {
+                id: transmitting_id,
+                len: payload.len,
+                data: payload.data,
+            })?;
             transmitting
-                .frame_sent(now())
+                .payload_sent(now())
                 .map_err(|e| format!("Frame sent: {e:?}"))?;
             continue;
         }
         if let Some(frame) = socket.recv(10)? {
             if frame.id == receiving_id {
                 transmitting
-                    .on_frame(frame, now(), &mut source)
+                    .on_payload(
+                        can_update::Payload {
+                            len: frame.len,
+                            data: frame.data,
+                        },
+                        now(),
+                        &mut source,
+                    )
                     .map_err(|e| format!("Device response: {e:?}"))?;
             }
         }

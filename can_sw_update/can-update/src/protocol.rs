@@ -2,16 +2,21 @@
 //! The first payload byte is the command discriminator; multibyte integers are LE.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// One classic CAN frame with up to eight payload bytes.
+/// Protocol payload with up to eight bytes.
 ///
 /// `len` identifies the number of valid bytes in `data`.
-pub struct CanFrame {
-    /// CAN identifier selected by the application.
-    pub id: u32,
+pub struct Payload {
     /// Number of valid payload bytes (0..=8).
     pub len: u8,
     /// Payload storage; bytes after `len` are not part of the frame.
     pub data: [u8; 8],
+}
+
+impl Payload {
+    /// Returns the valid payload bytes, rejecting an invalid length.
+    pub fn as_slice(&self) -> Result<&[u8], DecodeError> {
+        payload(self)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,17 +68,16 @@ fn put_u24(dst: &mut [u8], value: u32) -> Result<(), EncodeError> {
 fn get_u24(src: &[u8]) -> u32 {
     u32::from_le_bytes([src[0], src[1], src[2], 0])
 }
-fn frame(id: u32, bytes: &[u8]) -> CanFrame {
+fn make_payload(bytes: &[u8]) -> Payload {
     let mut data = [0u8; 8];
     data[..bytes.len()].copy_from_slice(bytes);
-    CanFrame {
-        id,
+    Payload {
         len: bytes.len() as u8,
         data,
     }
 }
 // Reject malformed DLC values before indexing the payload.
-fn payload(frame: &CanFrame) -> Result<&[u8], DecodeError> {
+fn payload(frame: &Payload) -> Result<&[u8], DecodeError> {
     if frame.len == 0 || frame.len > 8 {
         return Err(DecodeError::InvalidLength);
     }
@@ -88,8 +92,8 @@ fn exact(bytes: &[u8], len: usize) -> Result<(), DecodeError> {
 }
 
 impl TransmittingCommand {
-    /// Encodes a sender command into a CAN frame with identifier `id`.
-    pub fn encode(self, id: u32) -> Result<CanFrame, EncodeError> {
+    /// Encodes a sender command into a payload.
+    pub fn encode(self) -> Result<Payload, EncodeError> {
         let mut bytes = [0u8; 8];
         let len = match self {
             Self::UpdateInit { image_len, uuid } => {
@@ -122,11 +126,11 @@ impl TransmittingCommand {
                 8
             }
         };
-        Ok(frame(id, &bytes[..len]))
+        Ok(make_payload(&bytes[..len]))
     }
 
-    /// Decodes and validates a sender command from a CAN frame.
-    pub fn decode(frame: &CanFrame) -> Result<Self, DecodeError> {
+    /// Decodes and validates a sender command from a payload.
+    pub fn decode(frame: &Payload) -> Result<Self, DecodeError> {
         let b = payload(frame)?;
         match b[0] {
             1 => {
@@ -167,7 +171,7 @@ impl TransmittingCommand {
 impl ReceivingResponse {
     /// All RD replies contain command, three zero padding bytes, and device UUID.
     /// Encodes a receiver response tagged with the target device UUID.
-    pub fn encode(self, id: u32, uuid: u32) -> CanFrame {
+    pub fn encode(self, uuid: u32) -> Payload {
         let code = match self {
             Self::UpdateReady => 1,
             Self::BlockReady => 2,
@@ -179,12 +183,12 @@ impl ReceivingResponse {
         let mut bytes = [0u8; 8];
         bytes[0] = code;
         bytes[4..8].copy_from_slice(&uuid.to_le_bytes());
-        frame(id, &bytes)
+        make_payload(&bytes)
     }
 
     /// Returns the response type and the UUID of the responding device.
     /// Decodes a receiver response and returns its associated device UUID.
-    pub fn decode(frame: &CanFrame) -> Result<(Self, u32), DecodeError> {
+    pub fn decode(frame: &Payload) -> Result<(Self, u32), DecodeError> {
         let b = payload(frame)?;
         exact(b, 8)?;
         if b[1..4] != [0, 0, 0] {
@@ -229,8 +233,8 @@ mod tests {
             TransmittingCommand::UploadFinished { crc: 0x76543210 },
         ];
         for command in commands {
-            let encoded = command.encode(0x100).unwrap();
-            assert_eq!(encoded.id, 0x100);
+            let encoded = command.encode().unwrap();
+
             assert_eq!(TransmittingCommand::decode(&encoded), Ok(command));
         }
     }
@@ -244,7 +248,7 @@ mod tests {
             ReceivingResponse::UploadAck,
             ReceivingResponse::UploadNack,
         ] {
-            let encoded = response.encode(0x101, 0x12345678);
+            let encoded = response.encode(0x12345678);
             assert_eq!(encoded.len, 8);
             assert_eq!(encoded.data[1..4], [0, 0, 0]);
             assert_eq!(encoded.data[4..8], [0x78, 0x56, 0x34, 0x12]);
@@ -260,13 +264,13 @@ mod tests {
             image_len: 0x123456,
             uuid: 0x12345678,
         }
-        .encode(1)
+        .encode()
         .unwrap();
         assert_eq!(f.data, [1, 0x56, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12]);
     }
     #[test]
     fn reject_invalid_receiving_response() {
-        let valid = ReceivingResponse::BlockAck.encode(0x101, 0x12345678);
+        let valid = ReceivingResponse::BlockAck.encode(0x12345678);
         let mut invalid_padding = valid;
         invalid_padding.data[2] = 1;
         assert_eq!(
@@ -293,7 +297,7 @@ mod tests {
                 image_len: 0x1000000,
                 uuid: 0
             }
-            .encode(1),
+            .encode(),
             Err(EncodeError::ValueOutOfRange)
         );
         assert_eq!(
@@ -301,12 +305,11 @@ mod tests {
                 data: [0; 7],
                 len: 8
             }
-            .encode(1),
+            .encode(),
             Err(EncodeError::ValueOutOfRange)
         );
         assert_eq!(
-            TransmittingCommand::decode(&CanFrame {
-                id: 1,
+            TransmittingCommand::decode(&Payload {
                 len: 0,
                 data: [0; 8]
             }),

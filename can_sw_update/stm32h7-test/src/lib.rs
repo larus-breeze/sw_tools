@@ -2,8 +2,14 @@
 
 pub mod flash_bank2;
 
-use can_update::{CanFrame, ReceivingAction, ReceivingDevice, ReceivingState};
+use can_update::{Payload, ReceivingAction, ReceivingDevice, ReceivingState};
 use stm32h7xx_hal::flash::LockedFlashBank;
+
+pub struct CanFrame {
+    pub id: u32,
+    pub len: u8,
+    pub data: [u8; 8],
+}
 
 /// CAN transport used by the firmware-update protocol.
 pub trait CanPort {
@@ -16,6 +22,8 @@ pub trait CanPort {
 /// Does not restart the MCU or activate the new firmware.
 pub struct TestReceiver {
     device: ReceivingDevice,
+    transmitting_id: u32,
+    receiving_id: u32,
     previous: ReceivingState,
     writes: u32,
     image_size: usize,
@@ -23,10 +31,12 @@ pub struct TestReceiver {
 
 impl TestReceiver {
     pub fn new(uuid: u32, transmitting_id: u32, receiving_id: u32) -> Self {
-        let device = ReceivingDevice::new(uuid, transmitting_id, receiving_id);
+        let device = ReceivingDevice::new(uuid);
         Self {
             previous: device.state(),
             device,
+            transmitting_id,
+            receiving_id,
             writes: 0,
             image_size: 0,
         }
@@ -57,8 +67,16 @@ impl TestReceiver {
                 frame.data[0],
                 frame.len
             );
-            if let Err(e) = self.device.on_frame(frame, now_ms) {
-                defmt::warn!("Update protocol error: {:?}", defmt::Debug2Format(&e));
+            if frame.id == self.transmitting_id {
+                if let Err(e) = self.device.on_payload(
+                    Payload {
+                        len: frame.len,
+                        data: frame.data,
+                    },
+                    now_ms,
+                ) {
+                    defmt::warn!("Update protocol error: {:?}", defmt::Debug2Format(&e));
+                }
             }
         }
         self.drain(can, bank2, now_ms)?;
@@ -82,7 +100,12 @@ impl TestReceiver {
     ) -> Result<(), C::Error> {
         while let Some(action) = self.device.next_action() {
             match action {
-                ReceivingAction::SendFrame(frame) => {
+                ReceivingAction::SendPayload(payload) => {
+                    let frame = CanFrame {
+                        id: self.receiving_id,
+                        len: payload.len,
+                        data: payload.data,
+                    };
                     defmt::debug!("CAN TX id={=u32:#x}, cmd={=u8}", frame.id, frame.data[0]);
                     can.send(frame)?;
                 }

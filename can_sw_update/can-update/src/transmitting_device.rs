@@ -1,7 +1,7 @@
 //! Non-blocking sender. One frame is offered at a time; the caller must confirm
-//! successful CAN transmission via `frame_sent` before asking for another.
+//! successful CAN transmission via `payload_sent` before asking for another.
 use crate::crc::{stm32_crc_bytes, Stm32Crc};
-use crate::protocol::{CanFrame, ReceivingResponse, TransmittingCommand};
+use crate::protocol::{Payload, ReceivingResponse, TransmittingCommand};
 use crate::{BLOCK_SIZE, FLASH_ERASE_TIMEOUT_MS, PROTOCOL_TIMEOUT_MS};
 
 /// Maximum number of retransmissions after a block is rejected.
@@ -47,12 +47,10 @@ pub enum TransmittingError {
 
 /// Drives an upload without owning the CAN driver or firmware storage.
 ///
-/// The caller repeatedly obtains frames with [`Self::next_frame`], confirms
-/// successful transmission with [`Self::frame_sent`], passes received replies
-/// to [`Self::on_frame`], and calls [`Self::tick`] for timeout handling.
+/// The caller repeatedly obtains frames with [`Self::next_payload`], confirms
+/// successful transmission with [`Self::payload_sent`], passes received replies
+/// to [`Self::on_payload`], and calls [`Self::tick`] for timeout handling.
 pub struct TransmittingDevice {
-    transmitting_id: u32,
-    receiving_id: u32,
     state: TransmittingState,
     deadline: u32,
     uuid: u32,
@@ -64,14 +62,12 @@ pub struct TransmittingDevice {
     block: [u8; BLOCK_SIZE],
     cursor: usize,
     retries: u8,
-    pending: Option<CanFrame>,
+    pending: Option<Payload>,
 }
 impl TransmittingDevice {
-    /// Creates an idle sender using the supplied command and response CAN IDs.
-    pub const fn new(transmitting_id: u32, receiving_id: u32) -> Self {
+    /// Creates an idle sender without transport addressing.
+    pub const fn new() -> Self {
         Self {
-            transmitting_id,
-            receiving_id,
             state: TransmittingState::Idle,
             deadline: 0,
             uuid: 0,
@@ -164,8 +160,8 @@ impl TransmittingDevice {
         Ok(())
     }
     /// Obtain a CAN frame to transmit. Repeated calls return the same frame until
-    /// `frame_sent` is called. The caller must not report success before enqueueing it.
-    pub fn next_frame(&mut self) -> Result<Option<CanFrame>, TransmittingError> {
+    /// `payload_sent` is called. The caller must not report success before enqueueing it.
+    pub fn next_payload(&mut self) -> Result<Option<Payload>, TransmittingError> {
         if let Some(frame) = self.pending {
             return Ok(Some(frame));
         }
@@ -206,13 +202,13 @@ impl TransmittingDevice {
             _ => return Ok(None),
         };
         let frame = cmd
-            .encode(self.transmitting_id)
+            .encode()
             .map_err(|_| self.fail(TransmittingError::Encode))?;
         self.pending = Some(frame);
         Ok(Some(frame))
     }
     /// Called after the CAN driver accepted the frame for transmission.
-    pub fn frame_sent(&mut self, now: u32) -> Result<(), TransmittingError> {
+    pub fn payload_sent(&mut self, now: u32) -> Result<(), TransmittingError> {
         let frame = self.pending.take().ok_or(TransmittingError::Busy)?;
         match self.state {
             TransmittingState::SendingInit => {
@@ -241,23 +237,20 @@ impl TransmittingDevice {
     }
     /// Processes one receiver response and advances the upload state.
     ///
-    /// Responses with another CAN ID or device UUID are ignored. A block NACK
+    /// The caller filters CAN IDs. Responses with another device UUID are ignored. A block NACK
     /// retries the same block up to [`MAX_BLOCK_RETRIES`].
-    pub fn on_frame<S: FirmwareSource>(
+    pub fn on_payload<S: FirmwareSource>(
         &mut self,
-        frame: CanFrame,
+        frame: Payload,
         now: u32,
         source: &mut S,
     ) -> Result<(), TransmittingError> {
-        if frame.id != self.receiving_id {
-            return Ok(());
-        }
         if self.pending.is_some() {
             return Err(TransmittingError::Busy);
         }
         let (response, uuid) =
             ReceivingResponse::decode(&frame).map_err(|_| TransmittingError::Protocol)?;
-        // Replies from other devices on the shared CAN ID are not for this upload.
+        // Replies from other device UUIDs are not for this upload.
         if uuid != self.uuid {
             return Ok(());
         }
@@ -334,9 +327,9 @@ mod tests {
         }
     }
     fn sent(c: &mut TransmittingDevice, now: u32) -> TransmittingCommand {
-        let frame = c.next_frame().unwrap().unwrap();
-        assert_eq!(c.next_frame().unwrap(), Some(frame));
-        c.frame_sent(now).unwrap();
+        let frame = c.next_payload().unwrap().unwrap();
+        assert_eq!(c.next_payload().unwrap(), Some(frame));
+        c.payload_sent(now).unwrap();
         TransmittingCommand::decode(&frame).unwrap()
     }
     fn reply(
@@ -345,13 +338,13 @@ mod tests {
         response: ReceivingResponse,
         now: u32,
     ) -> Result<(), TransmittingError> {
-        c.on_frame(response.encode(0x101, c.uuid), now, s)
+        c.on_payload(response.encode(c.uuid), now, s)
     }
     #[test]
     fn full_transfer_short_block() {
         let image = [1, 2, 3, 4, 5, 6, 7, 8];
         let mut src = Bytes(&image);
-        let mut c = TransmittingDevice::new(0x100, 0x101);
+        let mut c = TransmittingDevice::new();
         c.start(&mut src, 42, 8).unwrap();
         assert_eq!(
             sent(&mut c, 0),
@@ -391,7 +384,7 @@ mod tests {
     fn three_retries_then_abort() {
         let image = [1, 2, 3, 4];
         let mut src = Bytes(&image);
-        let mut c = TransmittingDevice::new(0x100, 0x101);
+        let mut c = TransmittingDevice::new();
         c.start(&mut src, 42, 4).unwrap();
         sent(&mut c, 0);
         reply(&mut c, &mut src, ReceivingResponse::UpdateReady, 1).unwrap();
@@ -413,7 +406,7 @@ mod tests {
     fn timeout_aborts_without_retry() {
         let image = [1, 2, 3, 4];
         let mut src = Bytes(&image);
-        let mut c = TransmittingDevice::new(0x100, 0x101);
+        let mut c = TransmittingDevice::new();
         c.start(&mut src, 42, 4).unwrap();
         sent(&mut c, 100);
         assert_eq!(c.tick(100 + FLASH_ERASE_TIMEOUT_MS - 1), Ok(()));

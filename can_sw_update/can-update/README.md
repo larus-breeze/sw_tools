@@ -2,10 +2,10 @@
 
 First implementation step: hardware-independent, `no_std` CAN datagram codec.
 
-- Caller supplies the two actual CAN identifiers (Transmitting Device and Receiving Device).
+- Applications own CAN identifiers and filter incoming frames before passing payloads to the library.
 - The first payload byte selects the command/response.
 - u24 and u32 fields use little-endian byte order.
-- `TransmittingCommand::encode/decode` and `ReceivingResponse::encode/decode` handle frames.
+- `TransmittingCommand::encode/decode` and `ReceivingResponse::encode/decode` handle payloads.
 - No allocation, CAN driver, timer, or flash driver dependency.
 
 Run `cargo test` and `cargo check --lib` in this directory.
@@ -19,13 +19,13 @@ Run `cargo test` and `cargo check --lib` in this directory.
 
 ## CRC module (v0.2)
 
-`crc::Stm32Crc` implements the STM32 non-reflected 32-bit CRC (polynomial `0x04C11DB7`, init `0xFFFFFFFF`, no final XOR). `update_bytes` groups bytes as little-endian 32-bit words and rejects lengths not divisible by four. Call `update_bytes` incrementally across word-aligned chunks to compute the full-image CRC. The final firmware block may be shorter than 512 bytes but must be word-aligned.
+`crc::Stm32Crc` implements the STM32 non-reflected 32-bit CRC (polynomial `0x04C11DB7`, init `0xFFFFFFFF`, no final XOR). `update_bytes` groups bytes as little-endian 32-bit words and rejects lengths not divisible by four. Call `update_bytes` incrementally across word-aligned chunks to compute the full-image CRC. The final firmware block may be shorter than 512 bytes; CRC input is padded with 0xFF to a word boundary.
 
 Run `cargo test` and `cargo check --lib`.
 
 ## Receiving Device state machine (experimental v0.3)
 
-`ReceivingDevice::on_frame(frame, now_ms)` accepts Transmitting Device frames. `next_action()`
+`ReceivingDevice::on_payload(payload, now_ms)` accepts filtered Transmitting Device payloads. `next_action()`
 returns one hardware action; the application must consume it before delivering another
 frame. `EraseFlash`, `WriteFlash` and `VerifyImage` must be acknowledged via
 `flash_completed(success, now_ms)`. For `WriteFlash`, call `block_data()` before
@@ -39,7 +39,7 @@ Assumptions for this initial implementation:
 - The final `VerifyImage` action asks the application to verify stored flash.
 - `tick` checks CAN receive timeouts in waiting/receiving states; application
   flash operations have their own completion/error mechanism.
-- `on_frame` returns `Busy` if an action is still pending.
+- `on_payload` returns `Busy` if an action is still pending.
 - A failed erase returns `FlashFailure`; failed block writes emit BlockNack,
   failed image verification emits UploadNack.
 
@@ -49,13 +49,13 @@ precise CAN ID/command semantics should be integration-tested before use.
 
 ## Transmitting Device (v0.4)
 
-`TransmittingDevice` sends firmware using a caller-supplied `FirmwareSource` and two
-configurable CAN IDs. `start` reads the source to compute the complete image CRC.
-Call `next_frame()` to get one outgoing frame; call `frame_sent(now_ms)` only
-once the CAN driver has accepted it. Forward received frames via
-`on_frame(frame, now_ms, &mut source)` and periodically call `tick(now_ms)`.
+`TransmittingDevice` sends firmware using a caller-supplied `FirmwareSource` without
+CAN identifiers. `start` reads the source to compute the complete image CRC.
+Call `next_payload()` to get one outgoing payload; call `payload_sent(now_ms)` only
+once the CAN driver has accepted it. Forward filtered payloads via
+`on_payload(payload, now_ms, &mut source)` and periodically call `tick(now_ms)`.
 A BlockNack causes up to three **additional** attempts; a timeout aborts
-immediately. The image must be word-aligned and fit in the protocol's u24 length.
+immediately. The image must fit in the protocol's u24 length; CRC input is padded with 0xFF to a word boundary.
 
 Note: the sending state machine has no wall-clock timeout while the application
 is unable to enqueue a frame. This remains the application's responsibility.

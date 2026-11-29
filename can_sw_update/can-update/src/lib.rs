@@ -20,7 +20,7 @@ pub mod crc;
 /// CAN message encoding and decoding.
 pub mod protocol;
 pub use crc::{stm32_crc, stm32_crc_bytes, CrcError, Stm32Crc};
-pub use protocol::{CanFrame, DecodeError, EncodeError, ReceivingResponse, TransmittingCommand};
+pub use protocol::{DecodeError, EncodeError, Payload, ReceivingResponse, TransmittingCommand};
 /// Receiver state machine and flash-operation requests.
 pub mod receiving_device;
 pub use receiving_device::{

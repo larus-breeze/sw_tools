@@ -1,11 +1,9 @@
 //! End-to-end simulation: no CAN controller or flash hardware required.
 use can_update::{
-    CanFrame, FirmwareSource, ReceivingAction, ReceivingDevice, ReceivingError, ReceivingResponse,
+    FirmwareSource, Payload, ReceivingAction, ReceivingDevice, ReceivingError, ReceivingResponse,
     ReceivingState, TransmittingCommand, TransmittingDevice, TransmittingError, TransmittingState,
 };
 
-const TD: u32 = 0x100;
-const RD: u32 = 0x101;
 const UUID: u32 = 0x1234_5678;
 const TIMEOUT: u32 = 1500;
 
@@ -38,12 +36,12 @@ impl Rig {
         let image: Vec<u8> = (0..size)
             .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
             .collect();
-        let mut transmitting = TransmittingDevice::new(TD, RD);
+        let mut transmitting = TransmittingDevice::new();
         let mut source = Source(image);
         transmitting.start(&mut source, UUID, size as u32).unwrap();
         Self {
             transmitting,
-            receiving: ReceivingDevice::new(UUID, TD, RD),
+            receiving: ReceivingDevice::new(UUID),
             source,
             flash: vec![0xff; size],
             now: 0,
@@ -59,16 +57,16 @@ impl Rig {
     // Deliver one sender frame, then process all receiver actions synchronously.
     // Flash operations are modeled as immediate completions for this test.
     fn step(&mut self) -> bool {
-        let Some(mut frame) = self.transmitting.next_frame().unwrap() else {
+        let Some(mut frame) = self.transmitting.next_payload().unwrap() else {
             return false;
         };
         self.now += 1;
-        self.transmitting.frame_sent(self.now).unwrap();
+        self.transmitting.payload_sent(self.now).unwrap();
         if self.corrupt_first_block && !self.corrupted && frame.data[0] == 3 {
             frame.data[1] ^= 0x80;
             self.corrupted = true;
         }
-        self.receiving.on_frame(frame, self.now).unwrap();
+        self.receiving.on_payload(frame, self.now).unwrap();
         self.drain_actions();
         true
     }
@@ -96,13 +94,13 @@ impl Rig {
                         .flash_completed(actual == expected_crc, self.now)
                         .unwrap();
                 }
-                ReceivingAction::SendFrame(frame) => {
+                ReceivingAction::SendPayload(frame) => {
                     if ReceivingResponse::decode(&frame) == Ok((ReceivingResponse::BlockNack, UUID))
                     {
                         self.block_nacks += 1;
                     }
                     self.transmitting
-                        .on_frame(frame, self.now, &mut self.source)
+                        .on_payload(frame, self.now, &mut self.source)
                         .unwrap();
                     if self.receiving.state() == ReceivingState::WaitingRestart {
                         self.receiving.request_restart().unwrap();
@@ -162,10 +160,10 @@ fn corrupted_data_is_nacked_and_retried() {
 #[test]
 fn missing_ready_response_causes_sender_timeout() {
     let mut rig = Rig::new(4);
-    let frame = rig.transmitting.next_frame().unwrap().unwrap();
-    rig.transmitting.frame_sent(100).unwrap();
+    let _payload = rig.transmitting.next_payload().unwrap().unwrap();
+    rig.transmitting.payload_sent(100).unwrap();
     // The frame was lost: the Receiving Device never receives it.
-    assert_eq!(frame.id, TD);
+
     assert_eq!(rig.transmitting.tick(100 + 10_000 - 1), Ok(()));
     assert_eq!(
         rig.transmitting.tick(100 + 10_000),
@@ -201,20 +199,20 @@ fn replay_of_committed_block_does_not_write_flash_twice() {
     let crc = can_update::stm32_crc_bytes(&original).unwrap();
     let mut now = rig.now + 1;
     rig.receiving
-        .on_frame(
+        .on_payload(
             TransmittingCommand::BlockInit {
                 block_number: 0,
                 crc,
             }
-            .encode(TD)
+            .encode()
             .unwrap(),
             now,
         )
         .unwrap();
     assert_eq!(
         rig.receiving.next_action(),
-        Some(ReceivingAction::SendFrame(
-            ReceivingResponse::BlockReady.encode(RD, UUID)
+        Some(ReceivingAction::SendPayload(
+            ReceivingResponse::BlockReady.encode(UUID)
         ))
     );
     for (i, chunk) in original.chunks(7).enumerate() {
@@ -233,25 +231,25 @@ fn replay_of_committed_block_does_not_write_flash_twice() {
             }
         };
         rig.receiving
-            .on_frame(cmd.encode(TD).unwrap(), now)
+            .on_payload(cmd.encode().unwrap(), now)
             .unwrap();
     }
     assert_eq!(
         rig.receiving.next_action(),
-        Some(ReceivingAction::SendFrame(
-            ReceivingResponse::BlockAck.encode(RD, UUID)
+        Some(ReceivingAction::SendPayload(
+            ReceivingResponse::BlockAck.encode(UUID)
         ))
     );
     assert_eq!(rig.writes, vec![(0, 512)]);
     assert_eq!(&rig.flash[..512], &original);
     // Skipping the next block is rejected.
     assert_eq!(
-        rig.receiving.on_frame(
+        rig.receiving.on_payload(
             TransmittingCommand::BlockInit {
                 block_number: 2,
                 crc
             }
-            .encode(TD)
+            .encode()
             .unwrap(),
             now + 1,
         ),
@@ -279,10 +277,10 @@ fn out_of_sequence_block_number_is_rejected() {
         block_number: 2,
         crc,
     }
-    .encode(TD)
+    .encode()
     .unwrap();
     assert_eq!(
-        rig.receiving.on_frame(invalid, rig.now + 1),
+        rig.receiving.on_payload(invalid, rig.now + 1),
         Err(ReceivingError::InvalidBlock)
     );
     assert_eq!(rig.receiving.state(), ReceivingState::WaitingBlock);
@@ -293,14 +291,14 @@ fn out_of_sequence_block_number_is_rejected() {
         block_number: 1,
         crc,
     }
-    .encode(TD)
+    .encode()
     .unwrap();
-    assert_eq!(rig.receiving.on_frame(valid, rig.now + 2), Ok(()));
+    assert_eq!(rig.receiving.on_payload(valid, rig.now + 2), Ok(()));
     assert_eq!(rig.receiving.state(), ReceivingState::ReceivingBlock);
     assert_eq!(
         rig.receiving.next_action(),
-        Some(ReceivingAction::SendFrame(
-            ReceivingResponse::BlockReady.encode(RD, UUID)
+        Some(ReceivingAction::SendPayload(
+            ReceivingResponse::BlockReady.encode(UUID)
         ))
     );
 }
@@ -319,10 +317,10 @@ fn unexpected_can_command_preserves_receiver_state() {
         data: [0x55; 7],
         len: 7,
     }
-    .encode(TD)
+    .encode()
     .unwrap();
     assert_eq!(
-        rig.receiving.on_frame(unexpected, rig.now + 1),
+        rig.receiving.on_payload(unexpected, rig.now + 1),
         Err(ReceivingError::UnexpectedCommand)
     );
     assert_eq!(rig.receiving.state(), ReceivingState::WaitingBlock);
@@ -335,42 +333,32 @@ fn unexpected_can_command_preserves_receiver_state() {
         block_number: 0,
         crc,
     }
-    .encode(TD)
+    .encode()
     .unwrap();
-    assert_eq!(rig.receiving.on_frame(valid, rig.now + 2), Ok(()));
+    assert_eq!(rig.receiving.on_payload(valid, rig.now + 2), Ok(()));
     assert_eq!(rig.receiving.state(), ReceivingState::ReceivingBlock);
     assert_eq!(
         rig.receiving.next_action(),
-        Some(ReceivingAction::SendFrame(
-            ReceivingResponse::BlockReady.encode(RD, UUID)
+        Some(ReceivingAction::SendPayload(
+            ReceivingResponse::BlockReady.encode(UUID)
         ))
     );
 }
 
-// Unrelated CAN identifiers must be ignored, even if their payload resembles
-// a protocol command. Malformed frames on our own identifier are rejected.
+// Malformed payloads must not change protocol state.
 #[test]
-fn foreign_and_malformed_can_frames_do_not_change_state() {
+fn malformed_payload_does_not_change_state() {
     let mut rig = Rig::new(12);
     assert!(rig.step());
     assert_eq!(rig.receiving.state(), ReceivingState::WaitingBlock);
 
-    let foreign = TransmittingCommand::UpdateInit {
-        image_len: 12,
-        uuid: UUID,
-    }
-    .encode(TD + 10)
-    .unwrap();
-    assert_eq!(rig.receiving.on_frame(foreign, rig.now + 1), Ok(()));
-
-    let malformed = CanFrame {
-        id: TD,
+    let malformed = Payload {
         len: 1,
         data: [2, 0, 0, 0, 0, 0, 0, 0],
     };
     assert_eq!(
-        rig.receiving.on_frame(malformed, rig.now + 2),
-        Err(ReceivingError::InvalidFrame)
+        rig.receiving.on_payload(malformed, rig.now + 2),
+        Err(ReceivingError::InvalidPayload)
     );
     assert_eq!(rig.receiving.state(), ReceivingState::WaitingBlock);
     assert_eq!(rig.receiving.next_action(), None);
@@ -382,14 +370,14 @@ fn foreign_and_malformed_can_frames_do_not_change_state() {
 // receiver while erase/write is still in progress.
 #[test]
 fn incoming_frames_are_rejected_during_flash_erase() {
-    let mut receiving = ReceivingDevice::new(UUID, TD, RD);
+    let mut receiving = ReceivingDevice::new(UUID);
     let init = TransmittingCommand::UpdateInit {
         image_len: 4,
         uuid: UUID,
     }
-    .encode(TD)
+    .encode()
     .unwrap();
-    receiving.on_frame(init, 10).unwrap();
+    receiving.on_payload(init, 10).unwrap();
     assert_eq!(receiving.state(), ReceivingState::Erasing);
     assert_eq!(
         receiving.next_action(),
@@ -400,14 +388,14 @@ fn incoming_frames_are_rejected_during_flash_erase() {
         block_number: 0,
         crc: 0,
     }
-    .encode(TD)
+    .encode()
     .unwrap();
     assert_eq!(
-        receiving.on_frame(block, 11),
+        receiving.on_payload(block, 11),
         Err(ReceivingError::UnexpectedCommand)
     );
     assert_eq!(
-        receiving.on_frame(init, 12),
+        receiving.on_payload(init, 12),
         Err(ReceivingError::UnexpectedCommand)
     );
     assert_eq!(receiving.state(), ReceivingState::Erasing);
@@ -419,22 +407,22 @@ fn incoming_frames_are_rejected_during_flash_erase() {
     assert_eq!(receiving.state(), ReceivingState::WaitingBlock);
     assert_eq!(
         receiving.next_action(),
-        Some(ReceivingAction::SendFrame(
-            ReceivingResponse::UpdateReady.encode(RD, UUID)
+        Some(ReceivingAction::SendPayload(
+            ReceivingResponse::UpdateReady.encode(UUID)
         ))
     );
 }
 
 #[test]
 fn incoming_frames_are_rejected_during_flash_write() {
-    let mut receiving = ReceivingDevice::new(UUID, TD, RD);
+    let mut receiving = ReceivingDevice::new(UUID);
     receiving
-        .on_frame(
+        .on_payload(
             TransmittingCommand::UpdateInit {
                 image_len: 4,
                 uuid: UUID,
             }
-            .encode(TD)
+            .encode()
             .unwrap(),
             0,
         )
@@ -446,37 +434,37 @@ fn incoming_frames_are_rejected_during_flash_write() {
     receiving.flash_completed(true, 1).unwrap();
     assert_eq!(
         receiving.next_action(),
-        Some(ReceivingAction::SendFrame(
-            ReceivingResponse::UpdateReady.encode(RD, UUID)
+        Some(ReceivingAction::SendPayload(
+            ReceivingResponse::UpdateReady.encode(UUID)
         ))
     );
 
     let bytes = [1u8, 2, 3, 4];
     let crc = can_update::stm32_crc_bytes(&bytes).unwrap();
     receiving
-        .on_frame(
+        .on_payload(
             TransmittingCommand::BlockInit {
                 block_number: 0,
                 crc,
             }
-            .encode(TD)
+            .encode()
             .unwrap(),
             2,
         )
         .unwrap();
     assert_eq!(
         receiving.next_action(),
-        Some(ReceivingAction::SendFrame(
-            ReceivingResponse::BlockReady.encode(RD, UUID)
+        Some(ReceivingAction::SendPayload(
+            ReceivingResponse::BlockReady.encode(UUID)
         ))
     );
     receiving
-        .on_frame(
+        .on_payload(
             TransmittingCommand::BlockDataLast {
                 data: [1, 2, 3, 4, 0, 0, 0],
                 len: 4,
             }
-            .encode(TD)
+            .encode()
             .unwrap(),
             3,
         )
@@ -495,10 +483,10 @@ fn incoming_frames_are_rejected_during_flash_write() {
         block_number: 1,
         crc,
     }
-    .encode(TD)
+    .encode()
     .unwrap();
     assert_eq!(
-        receiving.on_frame(unexpected, 4),
+        receiving.on_payload(unexpected, 4),
         Err(ReceivingError::UnexpectedCommand)
     );
     assert_eq!(receiving.state(), ReceivingState::WritingBlock);
@@ -510,8 +498,8 @@ fn incoming_frames_are_rejected_during_flash_write() {
     assert_eq!(receiving.state(), ReceivingState::WaitingBlock);
     assert_eq!(
         receiving.next_action(),
-        Some(ReceivingAction::SendFrame(
-            ReceivingResponse::BlockAck.encode(RD, UUID)
+        Some(ReceivingAction::SendPayload(
+            ReceivingResponse::BlockAck.encode(UUID)
         ))
     );
 }
