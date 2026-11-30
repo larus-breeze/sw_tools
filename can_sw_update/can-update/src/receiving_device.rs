@@ -97,6 +97,15 @@ impl ReceivingDevice {
         }
     }
 
+    /// Resets the receiver to its initial idle state,
+    /// preserving the device UUID.
+    ///
+    /// The application must ensure that no hardware
+    /// operations or pending actions remain outstanding.
+    pub fn reset(&mut self) {
+        *self = Self::new(self.uuid);
+    }
+
     /// Returns the current receiver state.
     pub const fn state(&self) -> State {
         self.state
@@ -151,12 +160,12 @@ impl ReceivingDevice {
     ///
     /// The application must filter CAN identifiers before calling this method.
     /// The addressed UUID is checked by the protocol.
-    pub fn on_payload(&mut self, frame: Payload, now: u32) -> Result<(), ReceivingError> {
+    pub fn on_payload(&mut self, payload: Payload, now: u32) -> Result<(), ReceivingError> {
         if self.pending.is_some() {
             return Err(ReceivingError::Busy);
         }
         let cmd =
-            TransmittingCommand::decode(&frame).map_err(|_| ReceivingError::InvalidPayload)?;
+            TransmittingCommand::decode(&payload).map_err(|_| ReceivingError::InvalidPayload)?;
         match (self.state, cmd) {
             (
                 State::Idle | State::Failed | State::Finished,

@@ -23,7 +23,7 @@ use stm32h7xx_hal as hal;
 use stm32h7xx_hal::flash::FlashExt;
 
 const TRANSMITTING_ID: u32 = 0x07f3;
-const RECEIVING_ID: u32 = 0x101;
+const RECEIVING_ID: u32 = 0x684;
 const UUID: u32 = 0x1234_5678;
 
 struct SocketCanPort<F> {

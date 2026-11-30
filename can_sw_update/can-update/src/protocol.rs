@@ -13,6 +13,21 @@ pub struct Payload {
 }
 
 impl Payload {
+    pub fn from_slice(slice: &[u8]) -> Option<Payload> {
+        if slice.len() > 8 {
+            None
+        } else {
+            let mut data = [0_u8; 8];
+            data[0..slice.len()].copy_from_slice(slice);
+            Some(
+                Payload {
+                    len: data.len() as u8,
+                    data
+                }
+            )
+        }
+    }
+
     /// Returns the valid payload bytes, rejecting an invalid length.
     pub fn as_slice(&self) -> Result<&[u8], DecodeError> {
         payload(self)

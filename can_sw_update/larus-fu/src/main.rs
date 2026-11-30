@@ -5,6 +5,25 @@ struct CanFrame {
     len: u8,
     data: [u8; 8],
 }
+
+impl core::fmt::Debug for CanFrame {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "can_id 0x{:x} data 0x{:02x}{:02x}{:02x}{:02x}_{:02x}{:02x}{:02x}{:02x}",
+            self.id,
+            self.data[0],
+            self.data[1],
+            self.data[2],
+            self.data[3],
+            self.data[4],
+            self.data[5],
+            self.data[6],
+            self.data[7]
+        )
+    }
+}
+
 use can_update::{FirmwareSource, TransmittingDevice, TransmittingState};
 use std::{
     env,
@@ -196,7 +215,7 @@ fn number(s: &str) -> Result<u32, Box<dyn Error>> {
     )
 }
 fn usage() -> &'static str {
-    "Usage: larus-fu --interface can0 --receiving-id 0x101 --uuid 0x12345678 firmware.bin\n\
+    "Usage: larus-fu --interface can0 --uuid 0x12345678 firmware.bin\n\
      ID and UUID accept decimal or 0x-prefixed hexadecimal. Firmware size max 16777215."
 }
 fn main() {
@@ -207,7 +226,6 @@ fn main() {
 }
 fn run() -> Result<(), Box<dyn Error>> {
     let mut interface = None;
-    let mut receiving_id = None;
     let transmitting_id = Some(TRANSMITTING_ID);
     let mut uuid = None;
     let mut path = None;
@@ -219,9 +237,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return Ok(());
             }
             "--interface" => interface = Some(args.next().ok_or("Missing interface")?),
-            "--receiving-id" => {
-                receiving_id = Some(number(&args.next().ok_or("Missing receiving ID")?)?)
-            }
             "--uuid" => uuid = Some(number(&args.next().ok_or("Missing UUID")?)?),
             _ if !arg.starts_with('-') && path.is_none() => path = Some(arg),
             _ => return Err(format!("Unknown or duplicate argument: {arg}\n{}", usage()).into()),
@@ -229,12 +244,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let interface = interface.ok_or(usage())?;
     let transmitting_id = transmitting_id.ok_or(usage())?;
-    let receiving_id = receiving_id.ok_or(usage())?;
     let uuid = uuid.ok_or(usage())?;
     let path = path.ok_or(usage())?;
     if transmitting_id > CAN_EFF_MASK
-        || receiving_id > CAN_EFF_MASK
-        || transmitting_id == receiving_id
     {
         return Err("Invalid or identical CAN IDs".into());
     }
@@ -291,7 +303,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             continue;
         }
         if let Some(frame) = socket.recv(10)? {
-            if frame.id == receiving_id {
+            if frame.id >= 0x400 && frame.id & 0x04 == 0x04  {
                 transmitting
                     .on_payload(
                         can_update::Payload {
