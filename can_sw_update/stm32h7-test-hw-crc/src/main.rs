@@ -21,10 +21,12 @@ use stm32h7_test::CanFrame;
 use stm32h7_test::{CanPort, TestReceiver};
 use stm32h7xx_hal as hal;
 use stm32h7xx_hal::flash::FlashExt;
+use stm32h7xx_hal::crc::CrcExt;
+use stm32h7_test::hardware_crc::HardwareCrc;
 
 const TRANSMITTING_ID: u32 = 0x07f3;
 const RECEIVING_ID: u32 = 0x684;
-const UUID: u32 = 0x1234_5678;
+const UUID: u32 = 0x9528_08f5;
 
 struct SocketCanPort<F> {
     can: F,
@@ -140,6 +142,7 @@ fn main() -> ! {
         .pll1_q_ck(50.MHz())
         .freeze(pwrcfg, &dp.SYSCFG);
     assert_eq!(ccdr.clocks.pll1_q_ck().unwrap().raw(), 50_000_000);
+    let hardware_crc = HardwareCrc::new(dp.CRC.crc(ccdr.peripheral.CRC));
     let fdcan_prec = ccdr
         .peripheral
         .FDCAN
@@ -169,7 +172,7 @@ fn main() -> ! {
     let mut last_cycles = cortex_m::peripheral::DWT::cycle_count();
     let mut fractional_cycles = 0u32;
     let mut now_ms = 0u32;
-    let mut receiver = TestReceiver::new(UUID, TRANSMITTING_ID, RECEIVING_ID);
+    let mut receiver = TestReceiver::new(UUID, TRANSMITTING_ID, RECEIVING_ID, hardware_crc);
     loop {
         let cycles = cortex_m::peripheral::DWT::cycle_count();
         fractional_cycles += cycles.wrapping_sub(last_cycles);

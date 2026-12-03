@@ -12,6 +12,8 @@
 pub const FLASH_ERASE_TIMEOUT_MS: u32 = 10_000;
 /// Maximum wait for every other protocol acknowledgement.
 pub const PROTOCOL_TIMEOUT_MS: u32 = 1_500;
+/// Receiver inactivity limit, longer than all sender block retry waits.
+pub const SESSION_TIMEOUT_MS: u32 = 10_000;
 /// Firmware block capacity in bytes; the final block may be shorter.
 const BLOCK_SIZE: usize = 512;
 
@@ -19,7 +21,7 @@ const BLOCK_SIZE: usize = 512;
 pub mod crc;
 /// CAN message encoding and decoding.
 pub mod protocol;
-pub use crc::{stm32_crc, stm32_crc_bytes, CrcError, Stm32Crc};
+pub use crc::{Crc, SoftwareCrc, CRC_INIT, stm32_crc, stm32_crc_bytes, CrcError, Stm32Crc};
 pub use protocol::{DecodeError, EncodeError, Payload, ReceivingResponse, TransmittingCommand};
 /// Receiver state machine and flash-operation requests.
 pub mod receiving_device;

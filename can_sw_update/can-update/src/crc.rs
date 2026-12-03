@@ -72,6 +72,25 @@ impl Stm32Crc {
     }
 }
 
+/// CRC backend. Each call starts from `initial`, not from a previous hardware state.
+/// Input is word-aligned, little-endian, with no reflection or final XOR.
+/// Implementations must return the updated accumulator and accept arbitrary seeds.
+pub trait Crc {
+    fn update(&mut self, initial: u32, bytes: &[u8]) -> Result<u32, CrcError>;
+}
+
+/// Default software backend.
+#[derive(Default)]
+pub struct SoftwareCrc;
+
+impl Crc for SoftwareCrc {
+    fn update(&mut self, initial: u32, bytes: &[u8]) -> Result<u32, CrcError> {
+        let mut crc = Stm32Crc { value: initial };
+        crc.update_bytes(bytes)?;
+        Ok(crc.finalize())
+    }
+}
+
 impl Default for Stm32Crc {
     fn default() -> Self {
         Self::new()

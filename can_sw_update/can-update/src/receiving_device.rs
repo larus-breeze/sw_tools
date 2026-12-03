@@ -1,8 +1,10 @@
 //! Non-blocking receiver for the firmware update protocol.
 //! Hardware operations are requested as actions and completed explicitly.
-use crate::crc::{stm32_crc_bytes, Stm32Crc};
+use crate::crc::{Crc, SoftwareCrc, CRC_INIT};
+#[cfg(test)]
+use crate::crc::stm32_crc_bytes;
 use crate::protocol::{Payload, ReceivingResponse, TransmittingCommand};
-use crate::{BLOCK_SIZE, FLASH_ERASE_TIMEOUT_MS, PROTOCOL_TIMEOUT_MS};
+use crate::{BLOCK_SIZE, SESSION_TIMEOUT_MS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Work requested from the application by the receiver state machine.
@@ -59,7 +61,8 @@ pub enum State {
 /// Incoming frames are handled by [`Self::on_payload`]. The host executes
 /// actions returned by [`Self::next_action`] and acknowledges completed
 /// flash operations with [`Self::flash_completed`].
-pub struct ReceivingDevice {
+pub struct ReceivingDevice<C: Crc = SoftwareCrc> {
+    crc: C,
     uuid: u32,
     state: State,
     deadline: u32,
@@ -73,13 +76,20 @@ pub struct ReceivingDevice {
     received: usize,
     buffer: [u8; BLOCK_SIZE],
     pending: Option<ReceivingAction>,
-    image_crc: Stm32Crc,
+    image_crc: u32,
 }
 
-impl ReceivingDevice {
+impl ReceivingDevice<SoftwareCrc> {
     /// Creates an idle receiver for a device UUID.
     pub const fn new(uuid: u32) -> Self {
+        Self::with_crc(uuid, SoftwareCrc)
+    }
+}
+impl<C: Crc> ReceivingDevice<C> {
+    /// Creates an idle receiver with a custom CRC backend.
+    pub const fn with_crc(uuid: u32, crc: C) -> Self {
         Self {
+            crc,
             uuid,
             state: State::Idle,
             deadline: 0,
@@ -93,7 +103,7 @@ impl ReceivingDevice {
             received: 0,
             buffer: [0xFF; BLOCK_SIZE],
             pending: None,
-            image_crc: Stm32Crc::new(),
+            image_crc: CRC_INIT,
         }
     }
 
@@ -103,7 +113,19 @@ impl ReceivingDevice {
     /// The application must ensure that no hardware
     /// operations or pending actions remain outstanding.
     pub fn reset(&mut self) {
-        *self = Self::new(self.uuid);
+        self.state = State::Idle;
+        self.deadline = 0;
+        self.image_size = 0;
+        self.written = 0;
+        self.block_number = 0;
+        self.expected_block_crc = 0;
+        self.last_block_crc = None;
+        self.replaying_last_block = false;
+        self.block_len = 0;
+        self.received = 0;
+        self.buffer.fill(0xFF);
+        self.pending = None;
+        self.image_crc = CRC_INIT;
     }
 
     /// Returns the current receiver state.
@@ -135,10 +157,7 @@ impl ReceivingDevice {
         self.emit(ReceivingAction::SendPayload(response.encode(self.uuid)))
     }
     fn arm(&mut self, now: u32) {
-        self.deadline = now.wrapping_add(PROTOCOL_TIMEOUT_MS);
-    }
-    fn arm_erase(&mut self, now: u32) {
-        self.deadline = now.wrapping_add(FLASH_ERASE_TIMEOUT_MS);
+        self.deadline = now.wrapping_add(SESSION_TIMEOUT_MS);
     }
     fn fail(&mut self, error: ReceivingError) -> ReceivingError {
         self.state = State::Failed;
@@ -179,13 +198,13 @@ impl ReceivingDevice {
                 self.block_number = 0;
                 self.last_block_crc = None;
                 self.replaying_last_block = false;
-                self.image_crc.reset();
+                self.image_crc = CRC_INIT;
                 self.state = State::Erasing;
                 self.emit(ReceivingAction::EraseFlash {
                     image_size: image_len,
                 })?;
             }
-            (State::WaitingBlock, TransmittingCommand::BlockInit { block_number, crc }) => {
+            (State::WaitingBlock | State::ReceivingBlock, TransmittingCommand::BlockInit { block_number, crc }) => {
                 // Only the next block or the last committed block is valid.
                 // A replay is received and CRC-checked but never written again.
                 let replay = self.block_number > 0 && block_number == self.block_number - 1;
@@ -223,11 +242,13 @@ impl ReceivingDevice {
             (State::ReceivingBlock, TransmittingCommand::BlockDataLast { data, len }) => {
                 let count = len as usize;
                 if self.received + count != self.block_len {
-                    return Err(ReceivingError::InvalidBlock);
+                    self.state = State::WaitingBlock;
+                    self.arm(now);
+                    return self.response(ReceivingResponse::BlockNack);
                 }
                 self.buffer[self.received..self.received + count].copy_from_slice(&data[..count]);
                 self.received += count;
-                if stm32_crc_bytes(&self.buffer[..self.block_len.next_multiple_of(4)])
+                if self.crc.update(CRC_INIT, &self.buffer[..self.block_len.next_multiple_of(4)])
                     .map_err(|_| ReceivingError::InvalidBlock)?
                     != self.expected_block_crc
                 {
@@ -250,7 +271,7 @@ impl ReceivingDevice {
                 if self.written == self.image_size =>
             {
                 // This checks the stream; the application additionally verifies stored flash.
-                if self.image_crc.finalize() != crc {
+                if self.image_crc != crc {
                     self.state = State::Failed;
                     self.response(ReceivingResponse::UploadNack)?;
                 } else {
@@ -279,7 +300,7 @@ impl ReceivingDevice {
                     return Err(self.fail(ReceivingError::FlashFailure));
                 }
                 self.state = State::WaitingBlock;
-                self.arm_erase(now);
+                self.arm(now);
                 self.response(ReceivingResponse::UpdateReady)
             }
             State::WritingBlock => {
@@ -287,8 +308,8 @@ impl ReceivingDevice {
                     self.state = State::Failed;
                     return self.response(ReceivingResponse::BlockNack);
                 }
-                self.image_crc
-                    .update_bytes(&self.buffer[..self.block_len.next_multiple_of(4)])
+                self.image_crc = self.crc
+                    .update(self.image_crc, &self.buffer[..self.block_len.next_multiple_of(4)])
                     .map_err(|_| ReceivingError::InvalidBlock)?;
                 self.written += self.block_len as u32;
                 self.last_block_crc = Some(self.expected_block_crc);
@@ -323,7 +344,7 @@ impl ReceivingDevice {
     }
     /// Returns the CRC accumulated from successfully written firmware blocks.
     pub fn image_crc(&self) -> u32 {
-        self.image_crc.finalize()
+        self.image_crc
     }
 }
 
@@ -357,9 +378,9 @@ mod tests {
         assert_eq!(u.state(), State::Erasing);
         u.flash_completed(true, 300).unwrap();
         reply(&mut u, ReceivingResponse::UpdateReady);
-        assert_eq!(u.tick(300 + FLASH_ERASE_TIMEOUT_MS - 1), Ok(()));
+        assert_eq!(u.tick(300 + SESSION_TIMEOUT_MS - 1), Ok(()));
         assert_eq!(
-            u.tick(300 + FLASH_ERASE_TIMEOUT_MS),
+            u.tick(300 + SESSION_TIMEOUT_MS),
             Err(ReceivingError::Timeout)
         );
         assert_eq!(u.state(), State::Failed);

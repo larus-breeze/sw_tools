@@ -1,6 +1,8 @@
 //! Non-blocking sender. One frame is offered at a time; the caller must confirm
 //! successful CAN transmission via `payload_sent` before asking for another.
-use crate::crc::{stm32_crc_bytes, Stm32Crc};
+use crate::crc::{Crc, SoftwareCrc, CRC_INIT};
+#[cfg(test)]
+use crate::crc::stm32_crc_bytes;
 use crate::protocol::{Payload, ReceivingResponse, TransmittingCommand};
 use crate::{BLOCK_SIZE, FLASH_ERASE_TIMEOUT_MS, PROTOCOL_TIMEOUT_MS};
 
@@ -50,7 +52,8 @@ pub enum TransmittingError {
 /// The caller repeatedly obtains frames with [`Self::next_payload`], confirms
 /// successful transmission with [`Self::payload_sent`], passes received replies
 /// to [`Self::on_payload`], and calls [`Self::tick`] for timeout handling.
-pub struct TransmittingDevice {
+pub struct TransmittingDevice<C: Crc = SoftwareCrc> {
+    crc: C,
     state: TransmittingState,
     deadline: u32,
     uuid: u32,
@@ -64,10 +67,17 @@ pub struct TransmittingDevice {
     retries: u8,
     pending: Option<Payload>,
 }
-impl TransmittingDevice {
+impl TransmittingDevice<SoftwareCrc> {
     /// Creates an idle sender without transport addressing.
     pub const fn new() -> Self {
+        Self::with_crc(SoftwareCrc)
+    }
+}
+impl<C: Crc> TransmittingDevice<C> {
+    /// Creates an idle sender with a custom CRC backend.
+    pub const fn with_crc(crc: C) -> Self {
         Self {
+            crc,
             state: TransmittingState::Idle,
             deadline: 0,
             uuid: 0,
@@ -121,7 +131,7 @@ impl TransmittingDevice {
         if image_len == 0 || image_len > 0x00ff_ffff {
             return Err(TransmittingError::InvalidSize);
         }
-        let mut crc = Stm32Crc::new();
+        let mut crc = CRC_INIT;
         // Reuse a fixed-size buffer rather than allocating the whole image.
         let mut temp = [0xFFu8; BLOCK_SIZE];
         let mut offset = 0;
@@ -133,13 +143,13 @@ impl TransmittingDevice {
             source
                 .read(offset, &mut temp[..count])
                 .map_err(|_| TransmittingError::Source)?;
-            crc.update_bytes(&temp[..count.next_multiple_of(4)])
+            crc = self.crc.update(crc, &temp[..count.next_multiple_of(4)])
                 .map_err(|_| TransmittingError::InvalidSize)?;
             offset += count as u32;
         }
         self.uuid = uuid;
         self.image_len = image_len;
-        self.image_crc = crc.finalize();
+        self.image_crc = crc;
         self.offset = 0;
         self.block_number = 0;
         self.retries = 0;
@@ -172,7 +182,7 @@ impl TransmittingDevice {
             },
             TransmittingState::SendingBlockInit => TransmittingCommand::BlockInit {
                 block_number: self.block_number,
-                crc: stm32_crc_bytes(&self.block[..self.block_len.next_multiple_of(4)])
+                crc: self.crc.update(CRC_INIT, &self.block[..self.block_len.next_multiple_of(4)])
                     .map_err(|_| self.fail(TransmittingError::Protocol))?,
             },
             TransmittingState::SendingData => {
@@ -273,12 +283,7 @@ impl TransmittingDevice {
                 }
             }
             (TransmittingState::WaitingBlockAck, ReceivingResponse::BlockNack) => {
-                if self.retries >= MAX_BLOCK_RETRIES {
-                    return Err(self.fail(TransmittingError::BlockRejected));
-                }
-                self.retries += 1;
-                self.cursor = 0;
-                self.state = TransmittingState::SendingBlockInit;
+                self.retry_block(TransmittingError::BlockRejected)?;
             }
             (TransmittingState::WaitingUploadAck, ReceivingResponse::UploadAck) => {
                 self.state = TransmittingState::Completed
@@ -290,6 +295,16 @@ impl TransmittingDevice {
         }
         // Keep a deadline for each response stage; waiting stages are armed after transmission.
         let _ = now;
+        Ok(())
+    }
+    fn retry_block(&mut self, error: TransmittingError) -> Result<(), TransmittingError> {
+        if self.retries >= MAX_BLOCK_RETRIES {
+            return Err(self.fail(error));
+        }
+        self.retries += 1;
+        self.cursor = 0;
+        self.pending = None;
+        self.state = TransmittingState::SendingBlockInit;
         Ok(())
     }
     /// Checks acknowledgement deadlines using wrapping millisecond timestamps.
@@ -305,6 +320,9 @@ impl TransmittingDevice {
                 | TransmittingState::WaitingUploadAck
         ) && (now.wrapping_sub(self.deadline) as i32) >= 0
         {
+            if matches!(self.state, TransmittingState::WaitingBlockReady | TransmittingState::WaitingBlockAck) {
+                return self.retry_block(TransmittingError::Timeout);
+            }
             return Err(self.fail(TransmittingError::Timeout));
         }
         Ok(())

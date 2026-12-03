@@ -41,8 +41,7 @@ CAN identifiers. `start` reads the source to compute the complete image CRC.
 Call `next_payload()` to get one outgoing payload; call `payload_sent(now_ms)` only
 once the CAN driver has accepted it. Forward filtered payloads via
 `on_payload(payload, now_ms, &mut source)` and periodically call `tick(now_ms)`.
-A BlockNack causes up to three **additional** attempts; a timeout aborts
-immediately. The image must fit in the protocol's u24 length; CRC input is padded with 0xFF to a word boundary.
+A BlockNack or timeout waiting for BlockReady or BlockAck causes up to three **additional** attempts of the same block. UpdateReady and UploadAck timeouts still abort immediately. The image must fit in the protocol's u24 length; CRC input is padded with 0xFF to a word boundary.
 
 ## Integration tests
 
@@ -52,8 +51,18 @@ timeouts without external dependencies.
 
 `tests/integration.rs` checks that incoming CAN protocol commands cannot
 advance the Receiving Device during asynchronous flash erase or write operations.
-The 1500 ms receive timeout does not apply while flash hardware is busy.
+The receiver inactivity timeout is 10 seconds; sender block acknowledgement timeouts are 1500 ms. Neither receiver timeout applies while flash hardware is busy.
 
-**Known limitation:** Lost ACK recovery and duplicate block handling are not
-yet implemented. The simulator uses immediate flash completions; it does not
-model flash latency, CAN queue saturation, or reset/bootloader behavior.
+Lost BlockReady and BlockAck are recovered by retransmitting the block. The receiver accepts BlockInit during an incomplete block and checks replays without writing flash or updating image CRC twice. The simulator uses immediate flash completions; it does not model flash latency, CAN queue saturation, or reset/bootloader behavior. Responses do not carry block numbers or attempt IDs, so arbitrarily delayed responses cannot be reliably distinguished from current responses.
+
+## External CRC backend
+
+Implement `Crc::update(&mut self, initial: u32, bytes: &[u8]) -> Result<u32, CrcError>`.
+Each call must start from the supplied seed. For STM32 hardware, configure the
+32-bit polynomial 0x04C11DB7, disable input/output reversal, set INIT to
+`initial`, reset the CRC calculation, feed little-endian u32 words, and read DR.
+Reject unaligned lengths before touching the hardware. No final XOR is applied.
+The library handles FF padding and stores the running image CRC independently
+of the per-block CRC. Use `ReceivingDevice::with_crc(uuid, backend)` or
+`TransmittingDevice::with_crc(backend)`. Existing `new()` constructors use software.
+The application still owns final flash verification through VerifyImage.

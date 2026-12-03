@@ -108,6 +108,14 @@ impl TestReceiver {
                     };
                     defmt::debug!("CAN TX id={=u32:#x}, cmd={=u8}", frame.id, frame.data[0]);
                     can.send(frame)?;
+                    if self.device.state() == ReceivingState::WaitingRestart {
+                        if let Err(e) = self.device.request_restart() {
+                            defmt::error!(
+                                "Restart request failed: {:?}",
+                                defmt::Debug2Format(&e)
+                            );
+                        }
+                    }
                 }
                 ReceivingAction::EraseFlash { image_size } => {
                     defmt::info!("Prepare flash: erasing...");

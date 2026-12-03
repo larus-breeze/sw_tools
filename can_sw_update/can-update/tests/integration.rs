@@ -17,9 +17,9 @@ impl FirmwareSource for Source {
     }
 }
 
-struct Rig {
-    transmitting: TransmittingDevice,
-    receiving: ReceivingDevice,
+struct Rig<C: can_update::Crc = can_update::SoftwareCrc> {
+    transmitting: TransmittingDevice<C>,
+    receiving: ReceivingDevice<C>,
     source: Source,
     flash: Vec<u8>,
     now: u32,
@@ -29,19 +29,26 @@ struct Rig {
     corrupt_first_block: bool,
     corrupted: bool,
     block_nacks: usize,
+    drop_command: Option<u8>,
+    drop_response: Option<ReceivingResponse>,
 }
 impl Rig {
     fn new(size: usize) -> Self {
-        assert!(size > 0 && size % 4 == 0);
+        Self::with_crc(size, can_update::SoftwareCrc, can_update::SoftwareCrc)
+    }
+}
+impl<C: can_update::Crc> Rig<C> {
+    fn with_crc(size: usize, tx_crc: C, rx_crc: C) -> Self {
+        assert!(size > 0);
         let image: Vec<u8> = (0..size)
             .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
             .collect();
-        let mut transmitting = TransmittingDevice::new();
+        let mut transmitting = TransmittingDevice::with_crc(tx_crc);
         let mut source = Source(image);
         transmitting.start(&mut source, UUID, size as u32).unwrap();
         Self {
             transmitting,
-            receiving: ReceivingDevice::new(UUID),
+            receiving: ReceivingDevice::with_crc(UUID, rx_crc),
             source,
             flash: vec![0xff; size],
             now: 0,
@@ -51,6 +58,8 @@ impl Rig {
             corrupt_first_block: false,
             corrupted: false,
             block_nacks: 0,
+            drop_command: None,
+            drop_response: None,
         }
     }
 
@@ -65,6 +74,10 @@ impl Rig {
         if self.corrupt_first_block && !self.corrupted && frame.data[0] == 3 {
             frame.data[1] ^= 0x80;
             self.corrupted = true;
+        }
+        if self.drop_command == Some(frame.data[0]) {
+            self.drop_command = None;
+            return true;
         }
         self.receiving.on_payload(frame, self.now).unwrap();
         self.drain_actions();
@@ -89,12 +102,18 @@ impl Rig {
                     self.receiving.flash_completed(true, self.now).unwrap();
                 }
                 ReceivingAction::VerifyImage { expected_crc } => {
-                    let actual = can_update::stm32_crc_bytes(&self.flash).unwrap();
+                    let mut padded = self.flash.clone();
+                    padded.resize(padded.len().next_multiple_of(4), 0xFF);
+                    let actual = can_update::stm32_crc_bytes(&padded).unwrap();
                     self.receiving
                         .flash_completed(actual == expected_crc, self.now)
                         .unwrap();
                 }
                 ReceivingAction::SendPayload(frame) => {
+                    if self.drop_response.is_some() && ReceivingResponse::decode(&frame).ok().map(|(r, _)| r) == self.drop_response {
+                        self.drop_response = None;
+                        continue;
+                    }
                     if ReceivingResponse::decode(&frame) == Ok((ReceivingResponse::BlockNack, UUID))
                     {
                         self.block_nacks += 1;
@@ -117,11 +136,11 @@ impl Rig {
                 self.drain_actions();
                 return;
             }
-            assert!(
-                self.step(),
-                "sender stalled in {:?}",
-                self.transmitting.state()
-            );
+            if !self.step() {
+                self.now += TIMEOUT;
+                self.receiving.tick(self.now).unwrap();
+                self.transmitting.tick(self.now).unwrap();
+            }
         }
         panic!("too many frames");
     }
@@ -183,7 +202,7 @@ fn receiver_timeout_returns_error() {
 }
 
 // Simulate a replay after the original BlockAck was lost. The sender's
-// timeout policy is intentionally unchanged; inject the retransmission here.
+// replay is injected directly to test the receiver independently.
 #[test]
 fn replay_of_committed_block_does_not_write_flash_twice() {
     let mut rig = Rig::new(520);
@@ -502,4 +521,62 @@ fn incoming_frames_are_rejected_during_flash_write() {
             ReceivingResponse::BlockAck.encode(UUID)
         ))
     );
+}
+
+#[test]
+fn lost_block_frames_are_retried() {
+    for command in [2, 3, 4] {
+        let mut rig = Rig::new(520);
+        rig.drop_command = Some(command);
+        rig.finish();
+        assert_eq!(rig.flash, rig.source.0);
+        assert_eq!(rig.writes, vec![(0, 512), (512, 8)]);
+        assert_eq!(rig.drop_command, None);
+    }
+}
+
+#[test]
+fn lost_block_responses_are_retried() {
+    for response in [ReceivingResponse::BlockReady, ReceivingResponse::BlockAck] {
+        let mut rig = Rig::new(520);
+        rig.drop_response = Some(response);
+        rig.finish();
+        assert_eq!(rig.flash, rig.source.0);
+        assert_eq!(rig.writes, vec![(0, 512), (512, 8)]);
+        assert_eq!(rig.drop_response, None);
+    }
+}
+
+#[test]
+fn block_timeout_retry_limit() {
+    let mut rig = Rig::new(4);
+    assert!(rig.step());
+    for attempt in 0..=can_update::MAX_BLOCK_RETRIES {
+        rig.drop_command = Some(2);
+        assert!(rig.step());
+        rig.now += TIMEOUT;
+        let result = rig.transmitting.tick(rig.now);
+        if attempt < can_update::MAX_BLOCK_RETRIES {
+            assert_eq!(result, Ok(()));
+            assert_eq!(rig.transmitting.retries(), attempt + 1);
+        } else {
+            assert_eq!(result, Err(TransmittingError::Timeout));
+        }
+    }
+}
+
+#[test]
+fn custom_crc_backend_and_replay() {
+    struct External;
+    impl can_update::Crc for External {
+        fn update(&mut self, initial: u32, bytes: &[u8]) -> Result<u32, can_update::CrcError> {
+            assert_eq!(bytes.len() % 4, 0);
+            can_update::Crc::update(&mut can_update::SoftwareCrc, initial, bytes)
+        }
+    }
+    let mut rig = Rig::with_crc(1025, External, External);
+    rig.drop_response = Some(ReceivingResponse::BlockAck);
+    rig.finish();
+    assert_eq!(rig.flash, rig.source.0);
+    assert_eq!(rig.writes.len(), 3);
 }
