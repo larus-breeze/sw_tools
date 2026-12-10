@@ -36,6 +36,18 @@ external_wind_fields ()
 }
 
 const larus::FieldList&
+variometer_fields ()
+{
+  static const larus::FieldList v =
+    {
+      { "dev_speed_comp_4", larus::DType::f4, "speed compensation type 4: projected along the heading" },
+      { "dev_speed_comp_5", larus::DType::f4, "speed compensation type 5: ins_vel velocity and acceleration" },
+      { "vario_uncompensated_ins", larus::DType::f4, "uncompensated variometer from the ins_vel vertical velocity" },
+    };
+  return v;
+}
+
+const larus::FieldList&
 time_fields ()
 {
   static const larus::FieldList v =
@@ -163,6 +175,8 @@ parquet_export_t::open (const char *path, bool with_external_wind)
 	  d.fields = d.fields + external_wind_fields ();
 	  format += "+external_wind";
 	}
+      d.fields = d.fields + variometer_fields ();
+      format += "+variometer";
       d.fields = d.fields + time_fields ();
       format += "+time_ms";
 
