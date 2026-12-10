@@ -602,12 +602,12 @@ main (int argc, char *argv[])
 	    if (data_size_words * sizeof(uint32_t) == sizeof(float3vector))
 	      {
 		// no timestamp (older data)
-		memcpy ((uint8_t*) &(external_induction_timed), (uint8_t*) data_start, sizeof(float3vector) * sizeof(uint32_t));
+		memcpy ((uint8_t*) &(external_induction_timed), (uint8_t*) data_start, sizeof(float3vector));
 		external_induction_timed.timestamp = timestamp_TOW;
 	      }
 	    else if(	(data_size_words * sizeof(uint32_t) == sizeof(external_induction_timed)))
 	      {
-		  memcpy ((uint8_t*) &(external_induction_timed), (uint8_t*) data_start, sizeof(external_induction_timed) * sizeof(uint32_t));
+		  memcpy ((uint8_t*) &(external_induction_timed), (uint8_t*) data_start, sizeof(external_induction_timed));
 	      }
 	    else
 	      {
