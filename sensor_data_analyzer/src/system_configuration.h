@@ -39,6 +39,11 @@
 #define INS_VEL_2ND_AHRS	1 // second AHRS = INSLIB ins_vel Kalman filter
 #define INS_VEL_MAIN_AHRS	1 // ... and swapped with the first one
 
+#define REPORT_SPEED_COMPENSATION_INS_VEL 1 // Parquet dev_speed_comp_2: ins_vel speed compensation instead of type 2
+#ifndef UNCOMPENSATED_VARIO_FROM_INS_VEL
+#define UNCOMPENSATED_VARIO_FROM_INS_VEL 0  // 1: vertical speed and net vertical acceleration from ins_vel instead of KalmanVario_GNSS (tested: worse)
+#endif
+
 #define EXPORT_PARQUET_FILE	1 // write <infile>.parquet, needs -larrow -lparquet
 
 // pre-processing: find the takeoff, write .parquet output from this time before it
