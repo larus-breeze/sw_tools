@@ -43,6 +43,10 @@ variometer_fields ()
       { "dev_speed_comp_4", larus::DType::f4, "speed compensation type 4: projected along the heading" },
       { "dev_speed_comp_5", larus::DType::f4, "speed compensation type 5: ins_vel velocity and acceleration" },
       { "vario_uncompensated_ins", larus::DType::f4, "uncompensated variometer from the ins_vel vertical velocity" },
+      { "dev_vario_wind_down", larus::DType::f4, "speed compensator wind (circle average when circling) down" },
+      { "netto_vario_kinematic", larus::DType::f4, "experimental netto vario: vertical air velocity (TAS, attitude, learned alpha) - vertical ground velocity" },
+      { "netto_reference", larus::DType::f4, "TE vario (uncompensated + speed compensation) - polar sink" },
+      { "dev_alpha_eff", larus::DType::f4, "learned angle of attack + mounting angle, rad" },
     };
   return v;
 }

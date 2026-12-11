@@ -12,7 +12,8 @@
 
 // Column layout: .f124 (lib/parquet/larus_parquet_schema.h),
 // optionally followed by the injected external wind (north, east),
-// followed by speed compensation types 4 and 5 and the ins_vel uncompensated vario
+// followed by speed compensation types 4 and 5, the ins_vel uncompensated vario
+// the vertical speed compensator wind and the experimental netto vario
 // (not in state_vector_t, which is the .f124 layout),
 // followed by time_ms (int32, UTC time of week, see utc_time_of_week.h).
 //

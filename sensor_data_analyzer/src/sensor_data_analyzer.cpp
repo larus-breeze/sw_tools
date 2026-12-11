@@ -225,7 +225,7 @@ main (int argc, char *argv[])
 
       uint32_t record[(sizeof(measurement_data_t) + sizeof(float3vector)
 	  + sizeof(D_GNSS_coordinates_t) + sizeof(uint32_t)
-	  + sizeof(state_vector_t) + 2 * sizeof(float) + 3 * sizeof(float) + sizeof(int32_t))
+	  + sizeof(state_vector_t) + 2 * sizeof(float) + 7 * sizeof(float) + sizeof(int32_t))
 	  / sizeof(uint32_t)];
       uint8_t *p = (uint8_t*) record;
 
@@ -248,10 +248,13 @@ main (int argc, char *argv[])
 	  p += 2 * sizeof(float);
 	}
 #endif
-      const variometer_t &variometer = organizer->get_navigator ().get_variometer ();
-      const float variometer_signals[3] =
+      const navigator_t &navigator = organizer->get_navigator ();
+      const variometer_t &variometer = navigator.get_variometer ();
+      const netto_vario_t &netto = navigator.get_netto_vario ();
+      const float variometer_signals[7] =
 	{ variometer.get_speed_compensation (3), variometer.get_speed_compensation (4),
-	    variometer.get_vario_uncompensated_ins () };
+	    variometer.get_vario_uncompensated_ins (), navigator.get_speed_compensator_wind ()[DOWN],
+	    netto.get_netto_raw (), netto.get_netto_reference (), netto.get_alpha_eff () };
       memcpy (p, variometer_signals, sizeof(variometer_signals));
       p += sizeof(variometer_signals);
       memcpy (p, &time_ms, sizeof(time_ms));
