@@ -47,6 +47,7 @@ variometer_fields ()
       { "netto_vario_kinematic", larus::DType::f4, "experimental netto vario: vertical air velocity (TAS, attitude, learned alpha) - vertical ground velocity" },
       { "netto_reference", larus::DType::f4, "TE vario (uncompensated + speed compensation) - polar sink" },
       { "dev_alpha_eff", larus::DType::f4, "learned angle of attack + mounting angle, rad" },
+      { "vario_pressure_unfiltered", larus::DType::f4, "pressure vario before the Vario_P_TC filter" },
     };
   return v;
 }
