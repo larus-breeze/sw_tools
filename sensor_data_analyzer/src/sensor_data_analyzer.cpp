@@ -31,6 +31,7 @@
 #include <system_configuration.h>
 
 #include <iostream>
+#include <string>
 #include <fstream>
 #include "stdio.h"
 #include "stdlib.h"
@@ -734,6 +735,15 @@ main (int argc, char *argv[])
 	}
     }
 
+  if (organizer == 0 || records == 0)
+    {
+#if EXPORT_PARQUET_FILE
+      parquet_file.close ();
+#endif
+      cout << "No sensor data found. Is this an LRSX file? (Older formats: use convert_f37_to_lrsx)\n";
+      exit (1);
+    }
+
   organizer->cleanup_after_landing(); // latest here
 
   printf ("\n%d records in, %d ext_mag_records,  %d records out\n", records,
@@ -742,13 +752,11 @@ main (int argc, char *argv[])
   parquet_file.close (); // explicitly: exit() below skips destructors
 #endif
 
-  char buf[512];
-  strcpy (buf, argv[1]);
-  char *p = strrchr (buf, '/');
-  if (p == 0)
-    exit (1);
-  *p = 0;
-  write_EEPROM_dump (buf);
+  // the outputs go into the directory of the input file
+  std::string input_path (argv[1]);
+  size_t separator = input_path.find_last_of ("/\\");
+  std::string directory = (separator == std::string::npos) ? "." : input_path.substr (0, separator);
+  write_EEPROM_dump ((char*) directory.c_str ());
   write_permanent_data_file (argv[1]);
 
   exit (0);
