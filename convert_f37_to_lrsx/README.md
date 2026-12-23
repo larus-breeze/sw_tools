@@ -9,14 +9,22 @@ from `foo.EEPROM`), EEPROM_FILE, SENSOR_STATUS, then IMU_DATA, PRESSURE_DATA, SU
 and GNSS_ACC + GNSS_DATA / D_GNSS_DATA per GNSS epoch. The f37 data carry no time stamps: IMU and pressure
 records get a 10 ms clock, GNSS_ACC is zero (= not reported).
 
-Only the flight is converted: data earlier than 3 minutes before the takeoff and later than 3 minutes after
-the landing are dropped. Takeoff and landing are the start of the first and the end of the last period in
-which the GNSS ground speed stays above 15 m/s with a sat fix for 10 s (the analyzer's takeoff criterion).
-Several flights in one log are kept together with the ground time in between. If no flight is found, or with
+Only the flights are converted, each into its own file: data earlier than 3 minutes before the takeoff
+and later than 3 minutes after the landing are dropped (between two flights the cut is at the latest in the
+middle of the ground time). A log with several flights (e.g. a winch launch day) gives `foo_1.lrsx`,
+`foo_2.lrsx`, ...
+
+- airborne: GNSS ground speed above 15 m/s with a sat fix and dynamic pressure above 60 Pa (IAS about
+  10 m/s) for 10 s. The pitot condition keeps road transport in a trailer out; it is not used if the pitot
+  never showed flight (150 GNSS epochs).
+- ground stop between two flights: ground speed below 3 m/s and dynamic pressure below 30 Pa for 30 s, so a
+  glider hovering in wave or ridge lift against the wind is not cut.
+
+If no flight is found, or with
 
     convert_f37_to_lrsx -a path/foo.f37
 
-all data are kept.
+all data are kept in one file.
 
 Configuration, first found wins (all in the folder of the f37 file, nothing is written there):
 1. `configuration_data_file.dat` (binary EEPROM image)

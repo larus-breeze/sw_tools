@@ -42,6 +42,7 @@
 #include <fenv.h>
 #include <math.h>
 #include <vector>
+#include <algorithm>
 
 // The converted file looks like one written by the current firmware (FLEXIBLE_LOG_FILE_FORMAT_VERSION 2):
 // FILE_FORMAT_VERSION, LARUS_DESCRIPTION (from the *.EEPROM text), EEPROM_FILE, SENSOR_STATUS,
@@ -110,81 +111,162 @@ static void get_sample( const char *in_data, unsigned i, bool f50_format, legacy
 
 #define SAMPLES_PER_SECOND		100	//!< the IMU samples are 10 ms apart
 #define TRIM_MARGIN_S			180	//!< data kept before the takeoff and after the landing / s
-#define AIRBORNE_CONFIRMATION_S		10	//!< the ground speed must stay above AIRBORNE_TRIGGER_SPEED this long
+#define AIRBORNE_CONFIRMATION_S		10	//!< the airborne condition must hold this long
+#define GROUND_STOP_S			30	//!< standing still this long separates two flights
+#define GROUND_STOP_SPEED		3.0f	//!< ground speed / m/s below which the aircraft stands still
+#define PITOT_AIRBORNE_PA		60.0f	//!< dynamic pressure / Pa above which the aircraft flies (IAS ~ 10 m/s)
+#define PITOT_GROUND_PA			30.0f	//!< dynamic pressure / Pa below which the aircraft stands still (IAS ~ 7 m/s)
+#define PITOT_USABLE_EPOCHS		150	//!< the pitot is used if it showed flight in this many GNSS epochs
 
-//! find the flight(s) in the log: the start of the first and the end of the last period in which
-//! the GNSS ground speed stays above AIRBORNE_TRIGGER_SPEED with a sat fix for AIRBORNE_CONFIRMATION_S
-//! (the same criterion as the sensor_data_analyzer's takeoff finder)
+//! one output file: samples [first, end), takeoff and landing sample (both 0 if no flight)
+typedef struct
+{
+  unsigned first, end, takeoff, landing;
+  uint8_t takeoff_time[6]; //!< year (2 digits), month, day, hour, minute, second
+} flight_window_t;
+
+//! find the flights in the log
+//! airborne: GNSS ground speed above AIRBORNE_TRIGGER_SPEED with a sat fix and (if the pitot works) the
+//! dynamic pressure above PITOT_AIRBORNE_PA for AIRBORNE_CONFIRMATION_S (not when a trailer moves the sensor).
+//! Two flights are separated by a ground stop: GROUND_STOP_S below GROUND_STOP_SPEED and PITOT_GROUND_PA
+//! (not when the glider hovers in wave or ridge lift).
 class flight_finder_t
 {
 public:
   //! feed one GNSS epoch
   //! @param sample index of the current IMU sample
+  //! @param dynamic_pressure pitot pressure of the current sample / Pa
   //! @param date_time year (2 digits), month, day, hour, minute, second
-  void on_GNSS( unsigned sample, uint8_t sat_fix_type, float v_north, float v_east, const uint8_t *date_time)
+  void on_GNSS( unsigned sample, uint8_t sat_fix_type, float v_north, float v_east, float dynamic_pressure,
+		const uint8_t *date_time)
   {
-    // some logs contain garbage GNSS data: test before computing (floating point exceptions are enabled)
-    bool valid = ( sat_fix_type & SAT_FIX) && isfinite( v_north) && isfinite( v_east)
+    epoch_t e;
+    e.sample = sample;
+    // some logs contain garbage data: test before computing (floating point exceptions are enabled)
+    e.valid = ( sat_fix_type & SAT_FIX) && isfinite( v_north) && isfinite( v_east)
 	&& fabsf( v_north) < 1000.0f && fabsf( v_east) < 1000.0f;
-    if( not valid || ( v_north * v_north + v_east * v_east < AIRBORNE_TRIGGER_SPEED * AIRBORNE_TRIGGER_SPEED))
-      {
-	fast = false;
-	return;
-      }
-    if( not fast)
-      {
-	fast = true;
-	fast_since = sample;
-	memcpy( fast_since_time, date_time, sizeof( fast_since_time));
-      }
-    if( sample - fast_since >= AIRBORNE_CONFIRMATION_S * SAMPLES_PER_SECOND)
-      {
-	if( not found)
-	  {
-	    takeoff = fast_since;
-	    memcpy( takeoff_time, fast_since_time, sizeof( takeoff_time));
-	  }
-	landing = sample;
-	found = true;
-      }
+    e.ground_speed = e.valid ? sqrtf( v_north * v_north + v_east * v_east) : 0.0f;
+    e.dynamic_pressure = isfinite( dynamic_pressure) && fabsf( dynamic_pressure) < 1e5f ? dynamic_pressure : 0.0f;
+    memcpy( e.date_time, date_time, sizeof( e.date_time));
+    epochs.push_back( e);
   }
 
-  //! samples to keep: [first, end)
-  void get_window( unsigned samples, bool keep_all, unsigned &first, unsigned &end) const
+  //! the output files: one per flight, one with all data if there is no flight or keep_all is set
+  std::vector <flight_window_t> get_windows( unsigned samples, bool keep_all) const
   {
-    first = 0;
-    end = samples;
+    std::vector <flight_window_t> flights;
+    flight_window_t all = { 0, samples, 0, 0, { 0}};
     if( keep_all)
       {
 	printf ("all data kept\n");
-	return;
+	flights.push_back( all);
+	return flights;
       }
-    if( not found)
+
+    unsigned pitot_airborne = 0;
+    for( const epoch_t &e : epochs)
+      if( e.valid && e.ground_speed > AIRBORNE_TRIGGER_SPEED && e.dynamic_pressure > PITOT_AIRBORNE_PA)
+	++pitot_airborne;
+    const bool use_pitot = pitot_airborne >= PITOT_USABLE_EPOCHS;
+    printf ( use_pitot ? "flight detection: ground speed and pitot pressure\n"
+		       : "flight detection: ground speed only (pitot pressure not usable)\n");
+
+    bool fast = false, slow = false, ground_stop = true;
+    unsigned fast_since = 0, slow_since = 0;
+    const uint8_t *fast_since_time = 0;
+    for( const epoch_t &e : epochs)
+      {
+	bool is_fast = e.valid && e.ground_speed > AIRBORNE_TRIGGER_SPEED
+	    && ( not use_pitot || e.dynamic_pressure > PITOT_AIRBORNE_PA);
+	bool is_slow = e.valid && e.ground_speed < GROUND_STOP_SPEED
+	    && ( not use_pitot || e.dynamic_pressure < PITOT_GROUND_PA);
+
+	if( not is_slow)
+	  slow = false;
+	else if( not slow)
+	  {
+	    slow = true;
+	    slow_since = e.sample;
+	  }
+	else if( e.sample - slow_since >= GROUND_STOP_S * SAMPLES_PER_SECOND)
+	  ground_stop = true;
+
+	if( not is_fast)
+	  {
+	    fast = false;
+	    continue;
+	  }
+	if( not fast)
+	  {
+	    fast = true;
+	    fast_since = e.sample;
+	    fast_since_time = e.date_time;
+	  }
+	if( e.sample - fast_since < AIRBORNE_CONFIRMATION_S * SAMPLES_PER_SECOND)
+	  continue;
+	if( ground_stop) // a new flight
+	  {
+	    flight_window_t f = { 0, 0, fast_since, e.sample, { 0}};
+	    memcpy( f.takeoff_time, fast_since_time, sizeof( f.takeoff_time));
+	    flights.push_back( f);
+	    ground_stop = false;
+	  }
+	flights.back().landing = e.sample;
+      }
+
+    if( flights.empty())
       {
 	printf ("no flight found: all data kept\n");
-	return;
+	flights.push_back( all);
+	return flights;
       }
+
+    // margins, but not into the neighbour flights
     const unsigned margin = TRIM_MARGIN_S * SAMPLES_PER_SECOND;
-    first = takeoff > margin ? takeoff - margin : 0;
-    end = samples - landing > margin ? landing + margin : samples;
-    printf ("takeoff at %.1f s, landing at %.1f s: keeping %.1f s .. %.1f s of %.1f s\n",
-	    (double)takeoff / SAMPLES_PER_SECOND, (double)landing / SAMPLES_PER_SECOND,
-	    (double)first / SAMPLES_PER_SECOND, (double)end / SAMPLES_PER_SECOND,
-	    (double)samples / SAMPLES_PER_SECOND);
-    printf ("takeoff UTC 20%02u-%02u-%02u %02u:%02u:%02u, flight time %.1f min\n",
-	    takeoff_time[0], takeoff_time[1], takeoff_time[2], takeoff_time[3], takeoff_time[4], takeoff_time[5],
-	    (double)( landing - takeoff) / SAMPLES_PER_SECOND / 60.0);
+    for( unsigned i = 0; i < flights.size(); ++i)
+      {
+	flight_window_t &f = flights[i];
+	f.first = f.takeoff > margin ? f.takeoff - margin : 0;
+	if( i > 0)
+	  f.first = std::max( f.first, ( flights[i - 1].landing + f.takeoff) / 2);
+	f.end = samples - f.landing > margin ? f.landing + margin : samples;
+	if( i + 1 < flights.size())
+	  f.end = std::min( f.end, ( f.landing + flights[i + 1].takeoff) / 2);
+	printf ("flight %u of %u: takeoff at %.1f s, landing at %.1f s: keeping %.1f s .. %.1f s of %.1f s\n",
+		i + 1, (unsigned)flights.size(),
+		(double)f.takeoff / SAMPLES_PER_SECOND, (double)f.landing / SAMPLES_PER_SECOND,
+		(double)f.first / SAMPLES_PER_SECOND, (double)f.end / SAMPLES_PER_SECOND,
+		(double)samples / SAMPLES_PER_SECOND);
+	printf ("flight %u of %u: takeoff UTC 20%02u-%02u-%02u %02u:%02u:%02u, flight time %.1f min\n",
+		i + 1, (unsigned)flights.size(),
+		f.takeoff_time[0], f.takeoff_time[1], f.takeoff_time[2], f.takeoff_time[3], f.takeoff_time[4], f.takeoff_time[5],
+		(double)( f.landing - f.takeoff) / SAMPLES_PER_SECOND / 60.0);
+      }
+    return flights;
   }
 
 private:
-  bool found = false;
-  bool fast = false;
-  unsigned takeoff = 0, landing = 0, fast_since = 0;
-  uint8_t takeoff_time[6] = { 0};
-  uint8_t fast_since_time[6] = { 0};
+  typedef struct
+  {
+    unsigned sample;
+    bool valid;
+    float ground_speed;
+    float dynamic_pressure;
+    uint8_t date_time[6];
+  } epoch_t;
+  std::vector <epoch_t> epochs;
 };
 
-//! find the flight in *.f37 / *.f50 data
+//! output path: base + suffix + ".lrsx", with "_<n>" if the log contains several flights
+static void output_path( char *path, const char *base_path, const char *suffix, unsigned flight, unsigned flights)
+{
+  if( flights > 1)
+    sprintf( path, "%s%s_%u.lrsx", base_path, suffix, flight + 1);
+  else
+    sprintf( path, "%s%s.lrsx", base_path, suffix);
+}
+
+//! find the flights in *.f37 / *.f50 data
 static void find_flight( const char *in_data, unsigned records, bool f50_format, flight_finder_t &finder)
 {
   int32_t nano = 0;
@@ -196,7 +278,7 @@ static void find_flight( const char *in_data, unsigned records, bool f50_format,
       if( l.nano == nano) // no new GNSS epoch
 	continue;
       nano = l.nano;
-      finder.on_GNSS( i, l.sat_fix_type, l.speed[NORTH], l.speed[EAST], &l.year);
+      finder.on_GNSS( i, l.sat_fix_type, l.speed[NORTH], l.speed[EAST], sample.m.pitot_pressure, &l.year);
     }
 }
 
@@ -437,6 +519,7 @@ static int convert_lrsx( const char *in_path, const char *base_path, bool keep_a
   // pass 2: content and flight
   bool have_EEPROM = false, have_description = false, have_GNSS_ACC = false;
   unsigned samples = 0;
+  float dynamic_pressure = 0.0f;
   flight_finder_t finder;
   for( const lrsx_record_t &r : records)
     switch( r.type)
@@ -452,8 +535,16 @@ static int convert_lrsx( const char *in_path, const char *base_path, bool keep_a
 	have_GNSS_ACC = true;
 	break;
       case BASIC_SENSOR_DATA:
+	if( r.data_words * sizeof( uint32_t) == sizeof( measurement_data_t))
+	  dynamic_pressure = ((const measurement_data_t *)( in_data + r.position + 1))->pitot_pressure;
+	++samples;
+	break;
       case IMU_DATA:
 	++samples;
+	break;
+      case PRESSURE_DATA:
+	if( r.data_words * sizeof( uint32_t) == sizeof( pressure_data_timed_t))
+	  dynamic_pressure = ((const pressure_data_timed_t *)( in_data + r.position + 1))->dynamic_pressure;
 	break;
       case GNSS_DATA:
       case D_GNSS_DATA:
@@ -461,20 +552,39 @@ static int convert_lrsx( const char *in_path, const char *base_path, bool keep_a
 	  D_GNSS_coordinates_t c = D_GNSS_coordinates_t(); // a shorter GNSS_DATA record leaves the rest zero
 	  size_t bytes = r.data_words * sizeof( uint32_t);
 	  memcpy( (void *)&c, in_data + r.position + 1, bytes < sizeof( c) ? bytes : sizeof( c));
-	  finder.on_GNSS( samples, c.sat_fix_type, c.velocity[NORTH], c.velocity[EAST], &c.year);
+	  finder.on_GNSS( samples, c.sat_fix_type, c.velocity[NORTH], c.velocity[EAST], dynamic_pressure, &c.year);
 	}
 	break;
       default:
 	break;
       }
 
-  unsigned first_sample, end_sample;
-  finder.get_window( samples, keep_all, first_sample, end_sample);
+  const std::vector <flight_window_t> windows = finder.get_windows( samples, keep_all);
 
-  // pass 3: write
+  // older firmware: description and configuration from the *.EEPROM text written with the log
+  larus_description_t description;
+  bool add_description = false, add_EEPROM = false;
+  if( not have_description)
+    {
+      add_description = find_larus_description( in_path, base_path, description);
+      if( add_description)
+	print_larus_description( description);
+      else
+	printf( "no firmware / hardware ID found, LARUS_DESCRIPTION not written\n");
+    }
+  if( not have_EEPROM)
+    {
+      add_EEPROM = read_meta_data_file ( (char *)in_path);
+      if( not add_EEPROM)
+	printf ("no configuration found: the sensor_data_analyzer cannot process the output\n");
+    }
+
+  // pass 3: write, one file per flight
+  for( unsigned w = 0; w < windows.size(); ++w)
+  {
+  const unsigned first_sample = windows[w].first, end_sample = windows[w].end;
   char path[256];
-  strcpy( path, base_path);
-  strcat( path, "_v2.lrsx"); // never the input file
+  output_path( path, base_path, "_v2", w, windows.size()); // never the input file
   if (not flex_file.open (path))
     {
       printf ("Unable to open output file\n");
@@ -483,25 +593,10 @@ static int convert_lrsx( const char *in_path, const char *base_path, bool keep_a
     }
   uint32_t file_format_version = flexible_log_file_t::FLEXIBLE_LOG_FILE_FORMAT_VERSION;
   append( FILE_FORMAT_VERSION, file_format_version);
-
-  if( not have_description) // older firmware: from the *.EEPROM text written with the log
-    {
-      larus_description_t description;
-      if( find_larus_description( in_path, base_path, description))
-	{
-	  print_larus_description( description);
-	  append( LARUS_DESCRIPTION, description);
-	}
-      else
-	printf( "no firmware / hardware ID found, LARUS_DESCRIPTION not written\n");
-    }
-  if( not have_EEPROM) // older firmware: configuration from the *.EEPROM text
-    {
-      if( read_meta_data_file ( (char *)in_path))
-	append_EEPROM_file();
-      else
-	printf ("no configuration found: the sensor_data_analyzer cannot process the output\n");
-    }
+  if( add_description)
+    append( LARUS_DESCRIPTION, description);
+  if( add_EEPROM)
+    append_EEPROM_file();
 
   int32_t clock_ms = 0; // IMU clock for version 1 records
   unsigned sample = 0, samples_out = 0, GNSS_records = 0, D_GNSS_records = 0;
@@ -610,9 +705,11 @@ static int convert_lrsx( const char *in_path, const char *base_path, bool keep_a
 	}
     }
 
-  delete[] in_data;
   flex_file.close ();
   printf ("%u samples, %u GNSS + %u D-GNSS epochs -> %s\n", samples_out, GNSS_records, D_GNSS_records, path);
+  }
+
+  delete[] in_data;
   return 0;
 }
 
@@ -682,22 +779,6 @@ int main (int argc, char *argv[])
   else
     printf( "%s: no firmware / hardware ID found, LARUS_DESCRIPTION not written\n", base_path);
 
-  strcpy( path, base_path);
-  strcat( path, ".lrsx");
-  if (not flex_file.open (path))
-    {
-      printf ("Unable to open output file\n");
-      return -1;
-    }
-
-  uint32_t file_format_version = flexible_log_file_t::FLEXIBLE_LOG_FILE_FORMAT_VERSION;
-  append( FILE_FORMAT_VERSION, file_format_version);
-
-  if( have_description)
-    append( LARUS_DESCRIPTION, description);
-
-  append_EEPROM_file();
-
   streampos size = file.tellg ();
   unsigned records = size / record_size;
   if( size % record_size)
@@ -712,8 +793,27 @@ int main (int argc, char *argv[])
   flight_finder_t finder;
   if( not keep_all)
     find_flight( in_data, records, f50_format, finder);
-  unsigned first_sample, end_sample;
-  finder.get_window( records, keep_all, first_sample, end_sample);
+  const std::vector <flight_window_t> windows = finder.get_windows( records, keep_all);
+
+  // one file per flight
+  for( unsigned w = 0; w < windows.size(); ++w)
+  {
+  const unsigned first_sample = windows[w].first, end_sample = windows[w].end;
+  output_path( path, base_path, "", w, windows.size());
+  if (not flex_file.open (path))
+    {
+      printf ("Unable to open output file\n");
+      delete[] in_data;
+      return -1;
+    }
+
+  uint32_t file_format_version = flexible_log_file_t::FLEXIBLE_LOG_FILE_FORMAT_VERSION;
+  append( FILE_FORMAT_VERSION, file_format_version);
+
+  if( have_description)
+    append( LARUS_DESCRIPTION, description);
+
+  append_EEPROM_file();
 
   // fake system state in lack of hardware information
   system_state = GNSS_AVAILABLE | MTI_SENSOR_AVAILABE | MS5611_STATIC_AVAILABLE | PITOT_SENSOR_AVAILABLE;
@@ -804,8 +904,10 @@ int main (int argc, char *argv[])
 	}
     }
 
-  delete[] in_data;
   flex_file.close ();
   printf ("%u samples, %u GNSS + %u D-GNSS epochs -> %s\n", end_sample - first_sample, GNSS_records, D_GNSS_records, path);
+  }
+
+  delete[] in_data;
   return 0;
 }
