@@ -118,6 +118,15 @@ static void get_sample( const char *in_data, unsigned i, bool f50_format, legacy
 #define PITOT_GROUND_PA			30.0f	//!< dynamic pressure / Pa below which the aircraft stands still (IAS ~ 7 m/s)
 #define PITOT_USABLE_EPOCHS		150	//!< the pitot is used if it showed flight in this many GNSS epochs
 
+//! finite float test on the bit pattern: std::isfinite() may compile to an ordered comparison,
+//! which raises FE_INVALID on a NaN (floating point exceptions are enabled)
+static bool is_finite( float x)
+{
+  uint32_t bits;
+  memcpy( &bits, &x, sizeof( bits));
+  return ( bits & 0x7f800000) != 0x7f800000;
+}
+
 //! one output file: samples [first, end), takeoff and landing sample (both 0 if no flight)
 typedef struct
 {
@@ -143,10 +152,10 @@ public:
     epoch_t e;
     e.sample = sample;
     // some logs contain garbage data: test before computing (floating point exceptions are enabled)
-    e.valid = ( sat_fix_type & SAT_FIX) && isfinite( v_north) && isfinite( v_east)
+    e.valid = ( sat_fix_type & SAT_FIX) && is_finite( v_north) && is_finite( v_east)
 	&& fabsf( v_north) < 1000.0f && fabsf( v_east) < 1000.0f;
     e.ground_speed = e.valid ? sqrtf( v_north * v_north + v_east * v_east) : 0.0f;
-    e.dynamic_pressure = isfinite( dynamic_pressure) && fabsf( dynamic_pressure) < 1e5f ? dynamic_pressure : 0.0f;
+    e.dynamic_pressure = is_finite( dynamic_pressure) && fabsf( dynamic_pressure) < 1e5f ? dynamic_pressure : 0.0f;
     memcpy( e.date_time, date_time, sizeof( e.date_time));
     epochs.push_back( e);
   }
