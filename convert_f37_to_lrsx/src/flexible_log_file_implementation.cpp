@@ -12,8 +12,11 @@ bool flexible_log_file_implementation_t::open (char *file_name)
 
 bool flexible_log_file_implementation_t::close( void)
 {
+  if ( not outfile.is_open ())
+    return false;
   outfile.write( (const char *)flexible_log_file_t::buffer, (flexible_log_file_t::write_pointer - flexible_log_file_t::buffer) * sizeof( uint32_t));
   outfile.close ();
+  write_pointer = buffer; // ready for the next file
   return true;
 }
 
