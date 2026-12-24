@@ -97,6 +97,10 @@ inslib_fields ()
       { "insvel_gyr_bias_y", larus::DType::f4, "ins_vel gyro bias right, rad/s" },
       { "insvel_gyr_bias_z", larus::DType::f4, "ins_vel gyro bias down, rad/s" },
       { "gnss_fallback", larus::DType::i4, "navigator outputs from the GNSS-free AHRS (GNSS outage)" },
+      { "inslib_zupt_fed", larus::DType::i4, "1: zero velocity update fed to INSLIB (on ground, standing still), as for ins_vel" },
+      { "inslib_auto_zupt", larus::DType::i4, "INSLIB automatic ZUPT/ZARU triggers, cumulative" },
+      { "inslib_auto_zupt_active", larus::DType::i4, "INSLIB automatic ZUPT/ZARU detector fired this sample" },
+      { "inslib_downweighted", larus::DType::i4, "INSLIB fusions chi2-downweighted, cumulative" },
     };
   return v;
 }

@@ -64,9 +64,13 @@ struct inslib_output_t
   float insvel_acc_bias[3];	//!< ins_vel accelerometer bias / m/s^2
   float insvel_gyr_bias[3];	//!< ins_vel gyro bias / rad/s
   int32_t gnss_fallback;	//!< navigator outputs from the GNSS-free AHRS (outage)
+  int32_t inslib_zupt_fed;	//!< 1: our zero velocity update (on ground, standing) fed this sample
+  int32_t inslib_auto_zupt;	//!< INSLIB's own automatic ZUPT/ZARU triggers, cumulative
+  int32_t inslib_auto_zupt_active; //!< ins_auto_zupt_active(): INSLIB's detector fired this sample
+  int32_t inslib_downweighted;	//!< fusions chi2-downweighted, cumulative
 };
 // naturally aligned, no padding: packed into the Parquet record as it is
-static_assert( sizeof( inslib_output_t) == 152, "inslib_output_t layout");
+static_assert( sizeof( inslib_output_t) == 168, "inslib_output_t layout");
 
 class inslib_ins_runner_t
 {
@@ -219,6 +223,7 @@ public:
     feclearexcept( FE_UNDERFLOW | FE_INEXACT);
     feupdateenv( &fp_environment);
 
+    out.inslib_zupt_fed = m.zero_velocity_update;
     report( navigator);
   }
 
@@ -331,6 +336,9 @@ private:
 	out.insvel_gyr_bias[i] = gb[i];
       }
     out.gnss_fallback = navigator.is_GNSS_fallback_active();
+    out.inslib_auto_zupt = (int32_t) d->n_auto_zupt;
+    out.inslib_auto_zupt_active = filter->is_initialized && ins_auto_zupt_active( filter);
+    out.inslib_downweighted = (int32_t) d->n_downweighted;
   }
 
   ins_t *filter;
