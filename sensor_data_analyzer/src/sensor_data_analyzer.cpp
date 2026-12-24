@@ -53,6 +53,7 @@
 #include "mutex_implementation.h"
 #include "takeoff_finder.h"
 #include "pitot_offset_finder.h"
+#include "inslib_ins_runner.h"
 #if EXPORT_PARQUET_FILE
 # include "parquet_export.h"
 # include "utc_time_of_week.h"
@@ -409,6 +410,10 @@ main (int argc, char *argv[])
   system_state = fake_system_state;
   magnetometer_data_timed_t external_induction_timed;
 
+#if INSLIB_INS_COMPARISON
+  inslib_ins_runner_t inslib_ins;
+#endif
+
 #if EXPORT_PARQUET_FILE
   parquet_export_t parquet_file;
   if (not parquet_file.open ((std::string (argv[1]) + ".parquet").c_str ()))
@@ -418,7 +423,11 @@ main (int argc, char *argv[])
       // the schema must match the record packed below, field by field
       const size_t record_bytes = sizeof(observations) + sizeof(float3vector)
 	  + offsetof(D_GNSS_coordinates_t, relPosHeading) + sizeof(float) + sizeof(system_state)
-	  + sizeof(state_vector_t) + VARIOMETER_SIGNALS * sizeof(float) + sizeof(int32_t);
+	  + sizeof(state_vector_t) + VARIOMETER_SIGNALS * sizeof(float) + sizeof(int32_t)
+#if INSLIB_INS_COMPARISON
+	  + sizeof(inslib_output_t)
+#endif
+	  ;
       if (parquet_file.record_size () != record_bytes)
 	{
 	  cout << "Parquet schema (" << parquet_file.record_size () << " bytes) does not match the record ("
@@ -439,8 +448,11 @@ main (int argc, char *argv[])
 
       uint32_t record[(sizeof(measurement_data_t) + sizeof(float3vector)
 	  + sizeof(D_GNSS_coordinates_t) + sizeof(uint32_t)
-	  + sizeof(state_vector_t) + VARIOMETER_SIGNALS * sizeof(float) + sizeof(int32_t))
-	  / sizeof(uint32_t)];
+	  + sizeof(state_vector_t) + VARIOMETER_SIGNALS * sizeof(float) + sizeof(int32_t)
+#if INSLIB_INS_COMPARISON
+	  + sizeof(inslib_output_t) + sizeof(uint32_t)
+#endif
+	  ) / sizeof(uint32_t)];
       uint8_t *p = (uint8_t*) record;
 
       memcpy (p, &observations, sizeof(observations));
@@ -471,6 +483,10 @@ main (int argc, char *argv[])
       p += sizeof(variometer_signals);
       memcpy (p, &time_ms, sizeof(time_ms));
       p += sizeof(time_ms);
+#if INSLIB_INS_COMPARISON
+      memcpy (p, &inslib_ins.get_output (), sizeof(inslib_output_t));
+      p += sizeof(inslib_output_t);
+#endif
       parquet_file.append (record, p - (uint8_t*) record);
     };
 #endif
@@ -719,6 +735,11 @@ main (int argc, char *argv[])
 	    timestamp_TOW += 10; // ms
 	    ++records;
 
+#if INSLIB_INS_COMPARISON
+	    organizer->report_data (state_vector); // side-effect free: run the INS from the log start
+	    inslib_ins.on_IMU (state_vector, organizer->get_navigator ());
+#endif
+
 #if EXPORT_PARQUET_FILE
 	    const int32_t time_ms = utc_time_of_week.on_sample (basic_sample_clock_ms); // keep the clock running
 	    basic_sample_clock_ms += 10;
@@ -762,6 +783,11 @@ main (int argc, char *argv[])
 	    organizer->on_new_information (new_input);
 
 	    ++records;
+
+#if INSLIB_INS_COMPARISON
+	    organizer->report_data (state_vector); // side-effect free: run the INS from the log start
+	    inslib_ins.on_IMU (state_vector, organizer->get_navigator ());
+#endif
 
 #if EXPORT_PARQUET_FILE
 	    const int32_t time_ms = utc_time_of_week.on_sample (imu_data.timestamp); // keep the clock running
@@ -886,6 +912,9 @@ main (int argc, char *argv[])
 		new_input.type = D_GNSS_DATA;
 		new_input.data = &coordinates;
 		organizer->on_new_information (new_input);
+#if INSLIB_INS_COMPARISON
+		inslib_ins.on_GNSS (coordinates);
+#endif
 		coordinates.sat_fix_type = sat_fix_type_logged; // restored after a simulated no-fix epoch
 	      }
 #if EXPORT_PARQUET_FILE
@@ -938,6 +967,9 @@ main (int argc, char *argv[])
 		new_input.type = D_GNSS_DATA; // always report as d-GNSS !
 		new_input.data = &coordinates;
 		organizer->on_new_information (new_input);
+#if INSLIB_INS_COMPARISON
+		inslib_ins.on_GNSS (coordinates);
+#endif
 		coordinates.sat_fix_type = sat_fix_type_logged; // restored after a simulated no-fix epoch
 	      }
 #if EXPORT_PARQUET_FILE
@@ -987,6 +1019,9 @@ main (int argc, char *argv[])
 	    new_input.type = GNSS_ACC;
 	    new_input.data = &GNSS_noise;
 	    organizer->on_new_information (new_input);
+#if INSLIB_INS_COMPARISON
+	    inslib_ins.on_GNSS_noise (GNSS_noise);
+#endif
 	    ++GNSS_accuracy_records;
 	  }
 	  break;
@@ -1029,6 +1064,17 @@ main (int argc, char *argv[])
   if (GNSS_outage_simulation.active)
     printf ("Simulated GNSS outages: %u, handled by the navigator's GNSS-free fallback: %u\n",
 	    GNSS_outage_simulation.outages, organizer->get_navigator ().get_GNSS_outages ());
+
+#if INSLIB_INS_COMPARISON
+  {
+    const ins_diag_t *d = inslib_ins.get_diag ();
+    printf ("INSLIB INS: updates %u, GNSS seen %u used %u rejected(noise) %u quality exits %u large residuals %u, "
+	    "reacquire %u health resets %u fuse fails %u invalid input %u auto-ZUPT %u downweighted %u\n",
+	    d->n_updates, d->n_gnss_seen, d->n_gnss_used, d->n_gnss_rejected_noise, d->n_gnss_quality_exit,
+	    d->n_gnss_large_residual, d->n_reacquire, d->n_health_reset, d->n_fuse_fail, d->n_invalid_input,
+	    d->n_auto_zupt, d->n_downweighted);
+  }
+#endif
 
   printf ("\n%d records in, %d ext_mag_records,  %d records out\n", records,
 	  x_mag_records, records_out);

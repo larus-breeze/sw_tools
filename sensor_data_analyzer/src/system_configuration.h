@@ -43,9 +43,15 @@
 
 #define EXPORT_PARQUET_FILE	1 // write <infile>.parquet, needs -larrow -lparquet
 
+#ifndef INSLIB_INS_COMPARISON
+#define INSLIB_INS_COMPARISON	1 // run the INSLIB full INS (ins.c) in parallel, inslib_* / insvel_* columns
+#endif
+
 // pre-processing: find the takeoff, write .parquet output from this time before it
 // (processing always starts at the file start); 0: write all samples
+#ifndef OUTPUT_START_BEFORE_TAKEOFF_S
 #define OUTPUT_START_BEFORE_TAKEOFF_S	120
+#endif
 
 #define ASSERT  assert     //ASSERT is available in the sensor firmware.  assert in the C++ analyser environment.
 

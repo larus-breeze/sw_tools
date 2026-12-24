@@ -54,6 +54,54 @@ time_fields ()
   return v;
 }
 
+#if INSLIB_INS_COMPARISON
+//! layout: inslib_output_t (inslib_ins_runner.h)
+const larus::FieldList&
+inslib_fields ()
+{
+  static const larus::FieldList v =
+    {
+      { "inslib_state", larus::DType::i4, "INSLIB full INS: 0 off, 1 initialized, 2 ready" },
+      { "inslib_roll", larus::DType::f4, "INSLIB INS roll, rad" },
+      { "inslib_pitch", larus::DType::f4, "INSLIB INS pitch, rad" },
+      { "inslib_yaw", larus::DType::f4, "INSLIB INS yaw, rad" },
+      { "inslib_roll_sd", larus::DType::f4, "INSLIB INS roll 1-sigma, rad" },
+      { "inslib_pitch_sd", larus::DType::f4, "INSLIB INS pitch 1-sigma, rad" },
+      { "inslib_yaw_sd", larus::DType::f4, "INSLIB INS yaw 1-sigma, rad" },
+      { "inslib_vel_n", larus::DType::f4, "INSLIB INS velocity north, m/s" },
+      { "inslib_vel_e", larus::DType::f4, "INSLIB INS velocity east, m/s" },
+      { "inslib_vel_d", larus::DType::f4, "INSLIB INS velocity down, m/s" },
+      { "inslib_lat", larus::DType::f8, "INSLIB INS latitude, degrees" },
+      { "inslib_lon", larus::DType::f8, "INSLIB INS longitude, degrees" },
+      { "inslib_alt_msl", larus::DType::f4, "INSLIB INS altitude MSL (via the GNSS geoid separation), m" },
+      { "inslib_acc_bias_x", larus::DType::f4, "INSLIB INS accelerometer bias front, m/s^2" },
+      { "inslib_acc_bias_y", larus::DType::f4, "INSLIB INS accelerometer bias right, m/s^2" },
+      { "inslib_acc_bias_z", larus::DType::f4, "INSLIB INS accelerometer bias down, m/s^2" },
+      { "inslib_gyr_bias_x", larus::DType::f4, "INSLIB INS gyro bias front, rad/s" },
+      { "inslib_gyr_bias_y", larus::DType::f4, "INSLIB INS gyro bias right, rad/s" },
+      { "inslib_gyr_bias_z", larus::DType::f4, "INSLIB INS gyro bias down, rad/s" },
+      { "inslib_gnss_used", larus::DType::i4, "INSLIB INS GNSS fusions, cumulative" },
+      { "inslib_reinit", larus::DType::i4, "INSLIB INS re-acquisitions + health resets, cumulative" },
+      { "inslib_gnss_vel_residual", larus::DType::f4, "INSLIB INS |velocity residual| of the last GNSS fusion, m/s" },
+      { "insvel_valid", larus::DType::i4, "ins_vel AHRS initialized" },
+      { "insvel_roll", larus::DType::f4, "ins_vel roll (no GNSS-outage crossfade), rad" },
+      { "insvel_pitch", larus::DType::f4, "ins_vel pitch (no GNSS-outage crossfade), rad" },
+      { "insvel_yaw", larus::DType::f4, "ins_vel yaw (no GNSS-outage crossfade), rad" },
+      { "insvel_vel_n", larus::DType::f4, "ins_vel velocity north, m/s" },
+      { "insvel_vel_e", larus::DType::f4, "ins_vel velocity east, m/s" },
+      { "insvel_vel_d", larus::DType::f4, "ins_vel velocity down, m/s" },
+      { "insvel_acc_bias_x", larus::DType::f4, "ins_vel accelerometer bias front, m/s^2" },
+      { "insvel_acc_bias_y", larus::DType::f4, "ins_vel accelerometer bias right, m/s^2" },
+      { "insvel_acc_bias_z", larus::DType::f4, "ins_vel accelerometer bias down, m/s^2" },
+      { "insvel_gyr_bias_x", larus::DType::f4, "ins_vel gyro bias front, rad/s" },
+      { "insvel_gyr_bias_y", larus::DType::f4, "ins_vel gyro bias right, rad/s" },
+      { "insvel_gyr_bias_z", larus::DType::f4, "ins_vel gyro bias down, rad/s" },
+      { "gnss_fallback", larus::DType::i4, "navigator outputs from the GNSS-free AHRS (GNSS outage)" },
+    };
+  return v;
+}
+#endif
+
 template<typename T>
   T
   load (const uint8_t *p)
@@ -170,7 +218,13 @@ parquet_export_t::open (const char *path)
       d.fields = d.fields + variometer_fields ();
       format += "+variometer";
       d.fields = d.fields + time_fields ();
+#if INSLIB_INS_COMPARISON
+      d.fields = d.fields + inslib_fields ();
+#endif
       format += "+time_ms";
+#if INSLIB_INS_COMPARISON
+      format += "+inslib";
+#endif
 
       d.offset.resize (d.fields.size ());
       size_t o = 0;
