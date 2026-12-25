@@ -32,6 +32,8 @@
 
 #include <iostream>
 #include <fstream>
+#include <vector>
+#include <algorithm>
 #include "stdio.h"
 #include "stdlib.h"
 #include "string.h"
@@ -172,6 +174,52 @@ simulated_GNSS_outage (unsigned sample_index)
   return t < g.duration_s;
 }
 
+//! EXPERIMENT: LARUS_DGNSS_SIM=<file> replaces the logged D-GNSS baseline (relPosNED, relPosHeading).
+//! File: records { int32 GNSS time key ms (day * 86400000 + time of day), float N, E, D / m, float heading / rad },
+//! sorted by key. D-GNSS epochs not in the file lose the heading flag.
+struct D_GNSS_simulation_t
+{
+  struct record_t { int32_t key; float n, e, d, heading; };
+  std::vector<record_t> records;
+  unsigned replaced = 0, dropped = 0;
+  bool active = false;
+
+  void load (void)
+  {
+    const char *name = getenv ("LARUS_DGNSS_SIM");
+    if (name == 0)
+      return;
+    FILE *f = fopen (name, "rb");
+    record_t r;
+    while (f && fread (&r, sizeof(r), 1, f) == 1)
+      records.push_back (r);
+    if (f)
+      fclose (f);
+    active = true;
+    printf ("D-GNSS simulation: %zu baseline records from %s\n", records.size (), name);
+  }
+
+  void apply (D_GNSS_coordinates_t &c)
+  {
+    if (not active)
+      return;
+    int32_t key = c.day * 86400000 + c.hour * 3600000 + c.minute * 60000 + c.second * 1000 + c.nano / 1000000;
+    auto it = std::lower_bound (records.begin (), records.end (), key,
+				[](const record_t &a, int32_t k) { return a.key < k; });
+    if (it == records.end () || it->key != key)
+      {
+	c.sat_fix_type &= ~SAT_HEADING;
+	++dropped;
+	return;
+      }
+    c.relPosNED[NORTH] = it->n;
+    c.relPosNED[EAST] = it->e;
+    c.relPosNED[DOWN] = it->d;
+    c.relPosHeading = it->heading;
+    ++replaced;
+  }
+} D_GNSS_simulation;
+
 //! sat_fix_type of the GNSS record just read, see feed_GNSS_epoch()
 static uint8_t sat_fix_type_logged = 0;
 
@@ -289,6 +337,19 @@ apply_configuration_override (void)
 	  printf ("Sensor orientation override: %s = %.3f deg\n", name[i], orientation_override.degrees[i]);
       }
 
+  // EXPERIMENT: LARUS_ANT="baselength,slave_down,slave_right" (m) overrides the D-GNSS antenna geometry
+  if (const char *ant = getenv ("LARUS_ANT"))
+    {
+      float v[3];
+      if (sscanf (ant, "%f,%f,%f", v, v + 1, v + 2) == 3
+	  && ! store_configuration_value (ANT_BASELENGTH, v[0])
+	  && ! store_configuration_value (ANT_SLAVE_DOWN, v[1])
+	  && ! store_configuration_value (ANT_SLAVE_RIGHT, v[2]))
+	printf ("Antenna override: baselength %.3f down %.3f right %.3f m\n", v[0], v[1], v[2]);
+      else
+	printf ("Antenna override LARUS_ANT=%s failed\n", ant);
+    }
+
   if (pitot_offset_override.constant)
     {
       float EEPROM_offset = 0.0f;
@@ -367,6 +428,7 @@ main (int argc, char *argv[])
       printf ("\n");
     }
 
+  D_GNSS_simulation.load ();
   bool start_with_given_configuration = false;
   if (argc == 3)
     {
@@ -880,6 +942,7 @@ main (int argc, char *argv[])
 
 	    memcpy ((uint8_t*) &(coordinates), (uint8_t*) (input_buffer + 1),
 		    data_size_words * sizeof(uint32_t));
+	    D_GNSS_simulation.apply (coordinates);
 
 	    if (feed_GNSS_epoch (sample_index))
 	      {
@@ -1035,6 +1098,9 @@ main (int argc, char *argv[])
   if( GNSS_accuracy_records or D_GNSS_accuracy_records)
     printf ("%u GNSS accuracy records, %u D-GNSS accuracy records\n",
 	    GNSS_accuracy_records, D_GNSS_accuracy_records);
+  if (D_GNSS_simulation.active)
+    printf ("D-GNSS simulation: %u epochs replaced, %u without a record (heading dropped)\n",
+	    D_GNSS_simulation.replaced, D_GNSS_simulation.dropped);
 #if EXPORT_PARQUET_FILE
   parquet_file.close (); // explicitly: exit() below skips destructors
 #endif

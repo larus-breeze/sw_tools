@@ -51,6 +51,16 @@ This creates the executable `sensor_data_analyzer` in `Release_Linux`.
 * The pitot offset is measured while standing still before the takeoff; if it is constant,
   it overrides the configuration.
 
+Development options (environment variables):
+* `LARUS_ANT=baselength,down,right` (m): D-GNSS antenna geometry, overrides the configuration
+  (`ANT_BASELENGTH`, `ANT_SLAVE_DOWN`, `ANT_SLAVE_RIGHT`; negative baselength = secondary antenna
+  behind the primary one, e.g. in the tail unit).
+* `LARUS_DGNSS_SIM=file`: replaces the logged D-GNSS baseline (relPosNED, relPosHeading), e.g. to
+  simulate another antenna geometry. Binary records `{ int32 key, float N, E, D, heading }`,
+  sorted by key = GNSS day * 86400000 + time of day in ms (as in the D-GNSS record, nano / 1000000
+  truncated); D-GNSS epochs without a record lose the heading flag.
+  `tools/dgnss_sim/make_baseline_sim.py` creates such a file from the attitude of a previous run.
+
 Output, written next to the input file:
 * `infile.lrsx.parquet`: the processing results. Writing starts 2 minutes before the detected takeoff,
   see `OUTPUT_START_BEFORE_TAKEOFF_S` in `src/system_configuration.h` (0: write all samples).
