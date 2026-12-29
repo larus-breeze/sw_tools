@@ -70,6 +70,22 @@ Sample flight data can be found [here](https://schaefer.eit.h-da.de/Larus_SIL_te
 
 Build-time options are collected in `src/system_configuration.h`.
 
+**Regression test** on recorded flights: `tests/flight_regression.py` runs the
+SIL on each flight listed in `tests/flight_reference.json` and compares key
+figures of the output (vario, wind, air density, circling share, ...) with the
+stored reference. The flight logs are not part of this repository; point
+`LARUS_FLIGHT_DATA` to the folder that holds them (Linux, needs Python 3 with
+numpy and pyarrow). Without it the test is skipped.
+
+      cmake -S sw_tools/sensor_data_analyzer -B build -DLARUS_FLIGHT_DATA=/path/to/flights
+      # on x86 Linux with GCC, add -DCMAKE_CXX_FLAGS=-fno-tree-slp-vectorize until #77 is fixed
+      cmake --build build
+      ctest --test-dir build --output-on-failure
+
+If a change is meant to alter the results, regenerate the reference with
+`tests/flight_regression.py --emulator build/larus_emulator --data /path/to/flights flight_01 --update`
+and commit it with the change.
+
 ### How to use on Windows
 - w64devkit recommended for compiling within Eclipse
 - In system_configuration.h  set #define _WIN32 1
