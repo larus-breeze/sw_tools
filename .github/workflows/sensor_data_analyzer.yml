@@ -66,6 +66,76 @@ jobs:
           name: larus_emulator-linux
           path: build/larus_emulator
 
+  flight-regression:
+    name: SIL regression on recorded flights
+    runs-on: ubuntu-24.04
+    env:
+      # Flight logs for sensor_data_analyzer/tests/flight_reference.json
+      # (sw_tools#49): public release assets, checked against the SHA256 in
+      # flight_reference.json by the test itself.
+      FLIGHT_DATA_REPO: dspreitz/larus_flight_data
+      FLIGHT_DATA_TAG: testdata-v1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Arrow / Parquet for the Parquet output, from the Apache package
+      # repository as in sensor_data_analyzer/README.md (Ubuntu does not package them)
+      - name: Install Apache Arrow and Parquet
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y -V ca-certificates lsb-release wget
+          deb="apache-arrow-apt-source-latest-$(lsb_release --codename --short).deb"
+          wget -q "https://packages.apache.org/artifactory/arrow/$(lsb_release --id --short | tr 'A-Z' 'a-z')/$deb"
+          sudo apt-get install -y -V "./$deb"
+          sudo apt-get update
+          sudo apt-get install -y -V libarrow-dev libparquet-dev
+
+      # pyarrow reads the Parquet output; Ubuntu 24.04 does not package it
+      - name: Install Python packages
+        run: |
+          python3 -m venv venv
+          venv/bin/pip install -q numpy pyarrow
+
+      - name: Restore flight logs
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: flight_data
+          key: flight-data-${{ env.FLIGHT_DATA_TAG }}
+
+      - name: Download flight logs
+        id: download
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$FLIGHT_DATA_TAG" -R "$FLIGHT_DATA_REPO" -D flight_data -p '*.lrsx'
+          echo "downloaded=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save flight logs
+        if: steps.download.outputs.downloaded == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: flight_data
+          key: flight-data-${{ env.FLIGHT_DATA_TAG }}
+
+      # -fno-tree-slp-vectorize: workaround for #77 (GCC on x86 vectorizes a sqrt
+      # into unused SSE lanes, which hits the SIL's floating-point traps).
+      # Remove it with the fix for #77.
+      - name: Configure
+        run: >
+          cmake -S sensor_data_analyzer -B build -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_FLAGS=-fno-tree-slp-vectorize
+          -DLARUS_FLIGHT_DATA="$PWD/flight_data" -DPython3_EXECUTABLE="$PWD/venv/bin/python3"
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Regression test
+        run: ctest --test-dir build --output-on-failure --verbose
+
   windows:
     runs-on: windows-2022
     env:
