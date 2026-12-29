@@ -127,6 +127,281 @@ static bool is_finite( float x)
   return ( bits & 0x7f800000) != 0x7f800000;
 }
 
+static bool is_finite( double x)
+{
+  uint64_t bits;
+  memcpy( &bits, &x, sizeof( bits));
+  return ( bits & 0x7ff0000000000000ull) != 0x7ff0000000000000ull;
+}
+
+// Prototype data logger formats (2019 / 2020), float32 words without time stamps at 200 Hz, early forms of the
+// *.f37 record. Sat count, fix type and nano are not filled, the vertical velocity is a climb rate (up).
+// The files contain framing slips (a few words missing or extra) and may end with a partial record, so the
+// records are re-synchronized by plausibility (pressures, IMU, date, coordinates). Two 5 ms samples are averaged
+// into one 10 ms sample of the *.f37 layout.
+//
+// *.BIN (2019): 27 words: IMU, pitot, static, GNSS position, velocity, latitude, longitude, date, track, ground speed
+// *.FLG (2020): 31 words: the same plus the D-GNSS baseline as a unit vector (NED) and its heading (radians)
+
+#pragma pack(push, 1)
+//! one 5 ms sample of the *.BIN format (2019)
+typedef struct
+{
+  float3vector acc;		//!< XSENSE MTi1 IMU
+  float3vector gyro;
+  float3vector mag;
+  float pitot_pressure;
+  float static_pressure;
+  float3vector position;	//!< NED / m
+  float3vector speed;		//!< north, east / m/s, then UP (not down) / m/s
+  double latitude;
+  double longitude;
+  uint8_t year, month, day, hour, minute, second;
+  uint8_t SATS_number;		//!< not filled (0)
+  uint8_t sat_fix_type;		//!< not filled (0)
+  float heading_motion;		//!< ground track / degrees
+  float speed_motion;		//!< ground speed / m/s
+  int16_t geo_sep_dm;
+  uint16_t dummy;
+  uint32_t unused;		//!< 0
+} observations_bin2019_t;
+
+//! one 5 ms sample of the *.FLG format (2020)
+typedef struct
+{
+  float3vector acc;		//!< XSENSE MTi1 IMU
+  float3vector gyro;
+  float3vector mag;
+  float pitot_pressure;
+  float static_pressure;
+  float3vector position;	//!< NED / m
+  float3vector speed;		//!< north, east / m/s, then UP (not down) / m/s
+  float heading_motion;		//!< ground track / degrees
+  float speed_motion;		//!< ground speed / m/s
+  float3vector relPosNED;	//!< D-GNSS baseline primary -> secondary antenna, UNIT vector, 0 = no D-GNSS
+  float relPosHeading;		//!< D-GNSS baseline azimuth / radians, 0 .. 2 pi
+  float unknown[2];		//!< always 1.0, 0.0
+  double latitude;
+  double longitude;
+  uint8_t year, month, day, hour, minute, second;
+  int16_t geo_sep_dm;
+} observations_flg2020_t;
+#pragma pack(pop)
+
+static_assert( sizeof( observations_bin2019_t) == 27 * sizeof( float), "*.BIN record size");
+static_assert( sizeof( observations_flg2020_t) == 31 * sizeof( float), "*.FLG record size");
+
+//! the content of both prototype formats
+typedef struct
+{
+  float3vector acc, gyro, mag;
+  float pitot_pressure, static_pressure;
+  float3vector position, speed;		//!< speed NED (DOWN already negated)
+  float heading_motion, speed_motion;
+  double latitude, longitude;
+  uint8_t date_time[6];			//!< year (2 digits), month, day, hour, minute, second
+  int16_t geo_sep_dm;
+  bool D_GNSS;				//!< baseline valid
+  float3vector relPosNED;
+  float relPosHeading;
+} prototype_sample_t;
+
+static bool in_range( float x, float low, float high)
+{
+  return is_finite( x) && x >= low && x <= high;
+}
+
+static bool plausible_vector( const float3vector &v, float limit)
+{
+  return in_range( v[0], -limit, limit) && in_range( v[1], -limit, limit) && in_range( v[2], -limit, limit);
+}
+
+//! re-synchronization test, common part
+static bool plausible_prototype( const prototype_sample_t &s)
+{
+  const uint8_t *t = s.date_time;
+  return in_range( s.static_pressure, 30000.0f, 110000.0f)
+      && in_range( s.pitot_pressure, -2000.0f, 10000.0f)
+      && plausible_vector( s.acc, 200.0f)
+      && plausible_vector( s.gyro, 40.0f)
+      && plausible_vector( s.mag, 100.0f)
+      && t[1] >= 1 && t[1] <= 12 && t[2] >= 1 && t[2] <= 31 && t[3] < 24 && t[4] < 60 && t[5] < 60
+      && is_finite( s.latitude) && is_finite( s.longitude)
+      && fabs( s.latitude) <= 90.0 && fabs( s.longitude) <= 180.0;
+}
+
+//! decode one *.BIN record, false if not plausible
+static bool decode_bin2019( const uint32_t *words, prototype_sample_t &p)
+{
+  observations_bin2019_t s;
+  memcpy( (void *)&s, words, sizeof( s));
+  memset( (void *)&p, 0, sizeof( p));
+  p.acc = s.acc;
+  p.gyro = s.gyro;
+  p.mag = s.mag;
+  p.pitot_pressure = s.pitot_pressure;
+  p.static_pressure = s.static_pressure;
+  p.position = s.position;
+  p.speed = s.speed;
+  p.heading_motion = s.heading_motion;
+  p.speed_motion = s.speed_motion;
+  p.latitude = s.latitude;
+  p.longitude = s.longitude;
+  memcpy( p.date_time, &s.year, sizeof( p.date_time));
+  p.geo_sep_dm = s.geo_sep_dm;
+  if( not plausible_prototype( p))
+    return false;
+  if( is_finite( p.speed[DOWN]))
+    p.speed[DOWN] = -p.speed[DOWN]; // logged as climb rate
+  return true;
+}
+
+//! decode one *.FLG record, false if not plausible
+static bool decode_flg2020( const uint32_t *words, prototype_sample_t &p)
+{
+  observations_flg2020_t s;
+  memcpy( (void *)&s, words, sizeof( s));
+  memset( (void *)&p, 0, sizeof( p));
+  p.acc = s.acc;
+  p.gyro = s.gyro;
+  p.mag = s.mag;
+  p.pitot_pressure = s.pitot_pressure;
+  p.static_pressure = s.static_pressure;
+  p.position = s.position;
+  p.speed = s.speed;
+  p.heading_motion = s.heading_motion;
+  p.speed_motion = s.speed_motion;
+  p.latitude = s.latitude;
+  p.longitude = s.longitude;
+  memcpy( p.date_time, &s.year, sizeof( p.date_time));
+  p.geo_sep_dm = s.geo_sep_dm;
+  if( not plausible_prototype( p) || not plausible_vector( s.relPosNED, 2.0f))
+    return false;
+  if( is_finite( p.speed[DOWN]))
+    p.speed[DOWN] = -p.speed[DOWN]; // logged as climb rate
+  float length2 = SQR( s.relPosNED[0]) + SQR( s.relPosNED[1]) + SQR( s.relPosNED[2]);
+  p.D_GNSS = length2 > 0.81f && length2 < 1.21f && in_range( s.relPosHeading, -7.0f, 7.0f);
+  if( p.D_GNSS)
+    {
+      p.relPosNED = s.relPosNED;
+      p.relPosHeading = s.relPosHeading;
+    }
+  return true;
+}
+
+static float3vector mean( const float3vector &a, const float3vector &b)
+{
+  float3vector m;
+  for( unsigned i = 0; i < 3; ++i)
+    m[i] = 0.5f * ( a[i] + b[i]);
+  return m;
+}
+
+//! prototype data (*.BIN, *.FLG) -> *.f37 samples: re-synchronize, average two 5 ms samples, mark the GNSS epochs
+//! A new GNSS epoch (10 Hz) is a change of position or velocity; nano (not logged) is made up from the
+//! number of the epoch within the second. Fix: position and velocity plausible (sat fix type not logged),
+//! D-GNSS (*.FLG): a unit baseline vector.
+static void convert_prototype( const uint32_t *words, size_t size_words, bool flg_format,
+			       std::vector <legacy_observations_type> &out)
+{
+  const char *name = flg_format ? "*.FLG (2020)" : "*.BIN (2019)";
+  const size_t record_words = flg_format ? sizeof( observations_flg2020_t) / sizeof( uint32_t)
+					 : sizeof( observations_bin2019_t) / sizeof( uint32_t);
+  bool (*decode)( const uint32_t *, prototype_sample_t &) = flg_format ? decode_flg2020 : decode_bin2019;
+
+  std::vector <prototype_sample_t> samples;
+  samples.reserve( size_words / record_words);
+  size_t skipped_words = 0, resyncs = 0;
+  bool in_sync = false;
+  prototype_sample_t s, next;
+  for( size_t p = 0; p + record_words <= size_words; )
+    {
+      bool accept = decode( words + p, s)
+	  && ( in_sync || ( p + 2 * record_words <= size_words && decode( words + p + record_words, next)));
+      if( not accept)
+	{
+	  if( in_sync)
+	    ++resyncs;
+	  in_sync = false;
+	  ++skipped_words;
+	  ++p;
+	  continue;
+	}
+      in_sync = true;
+      samples.push_back( s);
+      p += record_words;
+    }
+  printf ("%s: %u samples at 200 Hz, %u re-synchronizations, %u words skipped\n",
+	  name, (unsigned)samples.size(), (unsigned)resyncs, (unsigned)skipped_words);
+
+  out.clear();
+  out.reserve( samples.size() / 2);
+  int32_t nano = -1; // of the last epoch
+  unsigned epoch_in_second = 0;
+  uint8_t epoch_second = 0xff;
+  unsigned epochs = 0, fixes = 0, headings = 0;
+  for( size_t i = 0; i + 1 < samples.size(); i += 2)
+    {
+      const prototype_sample_t &a = samples[i], &b = samples[i + 1];
+      legacy_observations_type o;
+      memset( (void *)&o, 0, sizeof( o));
+      o.m.acc = mean( a.acc, b.acc);
+      o.m.gyro = mean( a.gyro, b.gyro);
+      o.m.mag = mean( a.mag, b.mag);
+      o.m.pitot_pressure = 0.5f * ( a.pitot_pressure + b.pitot_pressure);
+      o.m.static_pressure = 0.5f * ( a.static_pressure + b.static_pressure);
+      // no sensor temperature and supply voltage: 0
+
+      legacy_coordinates_t &c = o.c;
+      c.position = b.position;
+      c.speed = b.speed;
+      c.heading_motion = b.heading_motion;
+      c.speed_motion = b.speed_motion;
+      c.latitude = b.latitude;
+      c.longitude = b.longitude;
+      memcpy( &c.year, b.date_time, sizeof( b.date_time));
+      c.geo_sep_dm = b.geo_sep_dm;
+      bool fix = plausible_vector( b.position, 1e6f) && plausible_vector( b.speed, 150.0f)
+	  && ( b.latitude != 0.0 || b.longitude != 0.0);
+      c.sat_fix_type = fix ? SAT_FIX : SAT_FIX_NONE;
+      if( fix && b.D_GNSS)
+	{
+	  c.sat_fix_type |= SAT_HEADING;
+	  c.relPosNED = b.relPosNED;
+	  c.relPosHeading = b.relPosHeading;
+	}
+
+      // new epoch: position or velocity changed within the pair or since the last pair
+      const prototype_sample_t &before = i > 0 ? samples[i - 1] : a;
+      bool new_epoch = i == 0
+	  || memcmp( (const void *)&b.position, (const void *)&before.position, sizeof( float3vector)) != 0
+	  || memcmp( (const void *)&b.speed, (const void *)&before.speed, sizeof( float3vector)) != 0;
+      if( new_epoch)
+	{
+	  if( b.date_time[5] != epoch_second)
+	    {
+	      epoch_second = b.date_time[5];
+	      epoch_in_second = 0;
+	    }
+	  else if( epoch_in_second < 9)
+	    ++epoch_in_second;
+	  int32_t new_nano = (int32_t)epoch_in_second * 100000000;
+	  if( new_nano == nano) // the converter detects an epoch by a change of nano
+	    ++new_nano;
+	  nano = new_nano;
+	  ++epochs;
+	  if( fix)
+	    ++fixes;
+	  if( c.sat_fix_type & SAT_HEADING)
+	    ++headings;
+	}
+      c.nano = nano;
+      out.push_back( o);
+    }
+  printf ("%s: %u samples at 100 Hz, %u GNSS epochs (%u with fix, %u with D-GNSS heading)\n",
+	  name, (unsigned)out.size(), epochs, fixes, headings);
+}
+
 //! one output file: samples [first, end), takeoff and landing sample (both 0 if no flight)
 typedef struct
 {
@@ -738,8 +1013,8 @@ int main (int argc, char *argv[])
     }
   if ((argc != 2))
     {
-      printf ("usage: %s [-a] infile.f37 | infile.f50 | infile.lrsx\n"
-	      "*.f37, *.f50: writes infile.lrsx, reads infile.EEPROM or infile.f50.EEPROM (configuration, firmware and hardware ID)\n"
+      printf ("usage: %s [-a] infile.f37 | infile.f50 | infile.BIN | infile.FLG | infile.lrsx\n"
+	      "*.f37, *.f50, *.BIN (2019), *.FLG (2020): writes infile.lrsx, reads infile.EEPROM or infile.f50.EEPROM (configuration, firmware and hardware ID)\n"
 	      "*.lrsx (format version 1 or 2): writes infile_v2.lrsx in the present format\n"
 	      "data earlier than %u s before the takeoff and later than %u s after the landing are dropped,\n"
 	      "-a: keep all data\n", argv[0], TRIM_MARGIN_S, TRIM_MARGIN_S);
@@ -756,9 +1031,12 @@ int main (int argc, char *argv[])
   char *extension = strrchr (base_path, '.');
   bool f50_format = extension != 0 && strcmp (extension, ".f50") == 0;
   bool lrsx_format = extension != 0 && strcmp (extension, ".lrsx") == 0;
-  if (extension == 0 || ( strcmp (extension, ".f37") != 0 && not f50_format && not lrsx_format))
+  bool bin2019_format = extension != 0 && ( strcmp (extension, ".BIN") == 0 || strcmp (extension, ".bin") == 0);
+  bool flg2020_format = extension != 0 && ( strcmp (extension, ".FLG") == 0 || strcmp (extension, ".flg") == 0);
+  if (extension == 0 || ( strcmp (extension, ".f37") != 0 && not f50_format && not lrsx_format && not bin2019_format
+      && not flg2020_format))
     {
-      cout << "Invalid file extension, expecting .f37, .f50 or .lrsx\n";
+      cout << "Invalid file extension, expecting .f37, .f50, .BIN, .FLG or .lrsx\n";
       return -1;
     }
   *extension = 0;
@@ -790,12 +1068,30 @@ int main (int argc, char *argv[])
 
   streampos size = file.tellg ();
   unsigned records = size / record_size;
-  if( size % record_size)
-    printf ("ignoring %u bytes after the last complete record\n", (unsigned)( size % record_size));
-  char *in_data = new char[size];
-  file.seekg (0, ios::beg);
-  file.read ( in_data, size);
-  file.close ();
+  char *in_data;
+  if( bin2019_format || flg2020_format) // -> *.f37 samples
+    {
+      size_t size_words = (size_t)size / sizeof( uint32_t);
+      uint32_t *words = new uint32_t[size_words + 1];
+      file.seekg (0, ios::beg);
+      file.read ( (char *)words, size_words * sizeof( uint32_t));
+      file.close ();
+      std::vector <legacy_observations_type> f37_samples;
+      convert_prototype( words, size_words, flg2020_format, f37_samples);
+      delete[] words;
+      records = (unsigned)f37_samples.size();
+      in_data = new char[records * sizeof( legacy_observations_type) + 1];
+      memcpy( in_data, (const void *)f37_samples.data(), records * sizeof( legacy_observations_type));
+    }
+  else
+    {
+      if( size % record_size)
+	printf ("ignoring %u bytes after the last complete record\n", (unsigned)( size % record_size));
+      in_data = new char[size];
+      file.seekg (0, ios::beg);
+      file.read ( in_data, size);
+      file.close ();
+    }
   if( f50_format)
     printf ("*.f50: low-cost IMU, second pressure sensor and ambient air data are not converted\n");
 

@@ -65,6 +65,27 @@ The 2022 `*.EEPROM` text differs from the present one:
   (`Vario_TC` >= 0.1) are read as usual.
 - magnetometer calibration and declination entries no longer exist and are ignored.
 
+## Prototype logger formats *.BIN (2019) and *.FLG (2020)
+
+    convert_f37_to_lrsx path/foo.BIN
+    convert_f37_to_lrsx path/foo.FLG
+
+float32 records at 200 Hz without time stamps, early forms of the f37 record:
+- *.BIN: 27 words: acc, gyro, mag, pitot, static, GNSS position (NED), velocity, latitude, longitude (double),
+  date/time bytes, ground track, ground speed, geoid separation
+- *.FLG: 31 words: the same plus the D-GNSS baseline as a UNIT vector (NED) and its heading (radians)
+
+The vertical GNSS velocity is logged as climb rate (up) and converted to down. Sat count, fix type and nano are
+not logged: a new GNSS epoch (10 Hz) is detected by a change of position or velocity, the fix from plausible
+position and velocity, D-GNSS from a unit baseline vector; nano is made up from the epoch number within the
+second. The files contain framing slips (words missing or extra) and partial records at the end, so the records
+are re-synchronized by plausibility (pressures, IMU, date, coordinates). Two samples are averaged into one 10 ms
+sample. Sensor temperature and supply voltage are not recorded (0). A configuration (`config.EEPROM`) is needed;
+for the 2020 flight with the antennas on the wings (secondary antenna right): `ANT_BASELEN = 1.0`,
+`ANT_SLAVE_RIGHT = 1.0`, `GNSS_CONFIG = 2.0`. Logs split by logger restarts can be joined with `cat`.
+The layout is chosen by the file extension. Some 2019 logs named `*.FLG` (e.g. 190914_OM_Flight) contain
+27-word records: rename (or link) them to `*.BIN`.
+
 # Sensor Data Analyzer (original description)
 Software-In-The-Loop Simulator for the Larus Glider Flight Sensor
 
