@@ -37,7 +37,8 @@ const char *debug_point_text[] =
     "CAN_BUS_ERROR",
     "CAN_BUS_OK",
     "NMEA_TO_CAN",
-    "CAN_TO_NMEA"	// keep in sync with debug_points (signal_flight_event.h)
+    "CAN_TO_NMEA",
+    "MAG_CALIBRATION_IMPLAUSIBLE"	// keep in sync with debug_points (signal_flight_event.h)
   };
 
 //! CAN_BUS_ERROR value: CAN_ESR bits 0..2 + 4..6, TX error counter in 8..15
@@ -125,6 +126,13 @@ print_flight_event_info (uint32_t debug_data, unsigned time)
 	  case NMEA_TO_CAN:
 	  case CAN_TO_NMEA:
 	    print_gateway_event (time, debug_point_text[debug_point], value);
+	    return;
+	  case MAG_CALIBRATION_IMPLAUSIBLE: // value: isotropy * 1000, < 0 mirrored, -32768 not finite
+	    if ((int16_t) value == -32768)
+	      printf ("@ %d: Debug: MAG_CALIBRATION_IMPLAUSIBLE, calibration rejected, isotropy not finite\n", time);
+	    else
+	      printf ("@ %d: Debug: MAG_CALIBRATION_IMPLAUSIBLE, calibration rejected, isotropy %.3f%s\n", time,
+		      (double) (int16_t) value * 0.001, (int16_t) value < 0 ? " (mirrored)" : "");
 	    return;
 	  default:
 	    break;
