@@ -30,7 +30,7 @@ Configuration, first found wins (all in the folder of the f37 file, nothing is w
 1. `configuration_data_file.dat` (binary EEPROM image)
 2. `config.EEPROM` (manual override for all logs of the folder)
 3. `foo.EEPROM`, written by the firmware together with the log
-4. `foo.f50.EEPROM` (name used by the 2022 firmware)
+4. `foo.f50.EEPROM` (name used by the 2021/2022 firmware, also `foo.f46.EEPROM`, `foo.f48.EEPROM`, ...)
 
 ## *.lrsx logs (format version 1 or 2)
 
@@ -64,6 +64,26 @@ The 2022 `*.EEPROM` text differs from the present one:
   are replaced by the present defaults (2 s, 30 s, 5 s, 30 s). Hand-edited files with degrees and seconds
   (`Vario_TC` >= 0.1) are read as usual.
 - magnetometer calibration and declination entries no longer exist and are ignored.
+
+## Logger formats *.f46, *.f48, *.f94, *.f99 (2021 to May 2022)
+
+    convert_f37_to_lrsx path/foo.f46
+
+float32 records at 100 Hz without time stamps; the extension is the number of words per record:
+- 24 measurement words (the first 24 words of the f50 record): acc, gyro, mag, low-cost IMU, pitot, static,
+  absolute pressure, temperatures, supply voltage
+- *.f46: 22 GNSS words: position (NED), velocity, acceleration, heading and speed of motion, D-GNSS baseline as a
+  UNIT vector (NED) and its heading (radians), latitude, longitude (double), date/time bytes, geoid separation
+- *.f48: the 24 GNSS words of the f37 record. Sat count and fix type are logged only from 2022-02.
+- *.f94, *.f99: the f46 record followed by 48 / 53 words of computed output (ignored)
+
+The vertical GNSS velocity was logged as climb rate (up) until May 2022: the sign is detected per file from the
+correlation with the change of the position and converted to down. A new GNSS epoch is detected by a change of
+position or velocity, the fix from plausible position and velocity (and the logged fix type, if any), D-GNSS
+from a unit baseline vector; nano is made up from the epoch number within the second if not logged. SD write
+errors dropped or repeated whole 4 KB blocks: the records are re-synchronized by plausibility as for the
+prototype formats. Logs without GNSS (*.f24) and the bench / simulation formats (*.f45, *.f79, *.f93, *.f97)
+are not supported.
 
 ## Prototype logger formats *.BIN (2019) and *.FLG (2020)
 

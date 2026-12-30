@@ -402,6 +402,229 @@ static void convert_prototype( const uint32_t *words, size_t size_words, bool fl
 	  name, (unsigned)out.size(), epochs, fixes, headings);
 }
 
+// Logger formats 2021 / early 2022 (firmware 0.0.1-xx), float32 words at 100 Hz without time stamps.
+// The file extension is the number of words per record. All records begin with the 24-word measurement record
+// (MTi IMU, low-cost IMU, pitot, static, second absolute pressure, two temperatures, supply voltage),
+// followed by the GNSS coordinates:
+// *.f46: coordinates of 22 words (no speed accuracy, sat count, fix type, nano)
+// *.f94, *.f99: the *.f46 record followed by 48 / 53 words of algorithm output (ignored)
+// *.f48: coordinates of 24 words in the layout of legacy_coordinates_t (2021: sat count and fix type not filled)
+// The vertical GNSS velocity was logged as climb rate (up) until May 2022: the sign is checked per file.
+// SD card write errors drop or repeat 4 KB blocks, so the records are re-synchronized by plausibility.
+
+#pragma pack(push, 1)
+//! measurement data of the 2021 formats (= the first 24 words of *.f50)
+typedef struct
+{
+  float3vector acc;		//!< XSENSE MTi1 IMU
+  float3vector gyro;
+  float3vector mag;
+  float3vector lowcost_acc;
+  float3vector lowcost_gyro;
+  float3vector lowcost_mag;
+  float pitot_pressure;
+  float static_pressure;
+  float absolute_pressure;	//!< second MS5611 on the PCB
+  float static_sensor_temperature;
+  float absolute_sensor_temperature;
+  float supply_voltage;
+} measurement_data_2021_t;
+
+//! GNSS coordinates of the *.f46 format (and the beginning of *.f94, *.f99)
+typedef struct
+{
+  float3vector position;	//!< NED / m
+  float3vector speed;		//!< north, east, vertical / m/s
+  float3vector acceleration;	//!< NED / m/s^2
+  float heading_motion;		//!< ground track / degrees
+  float speed_motion;		//!< ground speed / m/s
+  float3vector relPosNED;	//!< D-GNSS baseline as unit vector
+  float relPosHeading;		//!< D-GNSS baseline azimuth / radians
+  uint32_t padding;		//!< alignment of the doubles
+  double latitude;
+  double longitude;
+  uint8_t year, month, day, hour, minute, second;
+  int16_t geo_sep_dm;
+} coordinates_f46_t;
+#pragma pack(pop)
+
+static_assert( sizeof( measurement_data_2021_t) == 24 * sizeof( float), "2021 measurement record size");
+static_assert( sizeof( coordinates_f46_t) == 22 * sizeof( float), "*.f46 coordinates size");
+static_assert( sizeof( legacy_coordinates_t) == 24 * sizeof( float), "*.f48 coordinates size");
+
+//! record words of a 2021 format given by the file extension, 0 if none
+static unsigned format_2021_words( const char *extension)
+{
+  static const unsigned words[] = { 46, 48, 94, 99 };
+  for( unsigned w : words)
+    {
+      char name[8];
+      sprintf( name, ".f%u", w);
+      if( strcmp( extension, name) == 0)
+	return w;
+    }
+  return 0;
+}
+
+//! decode one record of a 2021 format, false if not plausible
+static bool decode_2021( const uint32_t *words, unsigned record_words, legacy_observations_type &o)
+{
+  measurement_data_2021_t m;
+  memcpy( (void *)&m, words, sizeof( m));
+  memset( (void *)&o, 0, sizeof( o));
+  o.m.acc = m.acc;
+  o.m.gyro = m.gyro;
+  o.m.mag = m.mag;
+  o.m.pitot_pressure = m.pitot_pressure;
+  o.m.static_pressure = m.static_pressure;
+  o.m.static_sensor_temperature = m.static_sensor_temperature;
+  o.m.supply_voltage = m.supply_voltage;
+
+  legacy_coordinates_t &c = o.c;
+  const uint32_t *coordinates = words + sizeof( m) / sizeof( uint32_t);
+  if( record_words == 48)
+    memcpy( (void *)&c, coordinates, sizeof( c));
+  else
+    {
+      coordinates_f46_t s;
+      memcpy( (void *)&s, coordinates, sizeof( s));
+      c.position = s.position;
+      c.speed = s.speed;
+      c.acceleration = s.acceleration;
+      c.heading_motion = s.heading_motion;
+      c.speed_motion = s.speed_motion;
+      c.relPosNED = s.relPosNED;
+      c.relPosHeading = s.relPosHeading;
+      c.latitude = s.latitude;
+      c.longitude = s.longitude;
+      memcpy( &c.year, &s.year, 6);
+      c.geo_sep_dm = s.geo_sep_dm;
+    }
+
+  bool no_date = c.year == 0 && c.month == 0 && c.day == 0;
+  return in_range( m.static_pressure, 30000.0f, 110000.0f)
+      && in_range( m.pitot_pressure, -2000.0f, 10000.0f)
+      && in_range( m.static_sensor_temperature, -50.0f, 100.0f)
+      && in_range( m.supply_voltage, 0.0f, 40.0f)
+      && plausible_vector( m.acc, 200.0f)
+      && plausible_vector( m.gyro, 40.0f)
+      && plausible_vector( m.mag, 100.0f)
+      && plausible_vector( m.lowcost_gyro, 40.0f)
+      && ( no_date || ( c.year >= 20 && c.year <= 23 && c.month >= 1 && c.month <= 12 && c.day >= 1 && c.day <= 31
+			&& c.hour < 24 && c.minute < 60 && c.second < 60))
+      && is_finite( c.latitude) && is_finite( c.longitude)
+      && fabs( c.latitude) <= 90.0 && fabs( c.longitude) <= 180.0;
+}
+
+//! 2021 formats -> *.f37 samples: re-synchronize, check the vertical velocity sign, set fix type and GNSS epochs
+//! A new GNSS epoch is a change of position or velocity. *.f48 since 2022 carries nano, sat count and fix type,
+//! else nano is made up from the number of the epoch within the second and the fix from plausible coordinates.
+//! D-GNSS: a unit baseline vector.
+static void convert_2021( const uint32_t *words, size_t size_words, unsigned record_words,
+			  std::vector <legacy_observations_type> &out)
+{
+  out.clear();
+  out.reserve( size_words / record_words);
+  size_t skipped_words = 0, resyncs = 0;
+  bool in_sync = false;
+  legacy_observations_type s, next;
+  for( size_t p = 0; p + record_words <= size_words; )
+    {
+      bool accept = decode_2021( words + p, record_words, s)
+	  && ( in_sync || ( p + 2 * record_words <= size_words && decode_2021( words + p + record_words, record_words, next)));
+      if( not accept)
+	{
+	  if( in_sync)
+	    ++resyncs;
+	  in_sync = false;
+	  ++skipped_words;
+	  ++p;
+	  continue;
+	}
+      in_sync = true;
+      out.push_back( s);
+      p += record_words;
+    }
+  printf ("*.f%u (2021): %u samples at 100 Hz, %u re-synchronizations, %u words skipped\n",
+	  record_words, (unsigned)out.size(), (unsigned)resyncs, (unsigned)skipped_words);
+
+  // fix type logged? (*.f48 since 2022)
+  bool logged_fix = false;
+  if( record_words == 48)
+    for( const legacy_observations_type &o : out)
+      if( o.c.sat_fix_type != 0 || o.c.SATS_number != 0)
+	{
+	  logged_fix = true;
+	  break;
+	}
+
+  // vertical velocity: down (as today) or climb rate? Compare with the change of the down position.
+  double correlation = 0.0;
+  for( size_t i = 100; i + 100 < out.size(); i += 100)
+    {
+      const legacy_coordinates_t &a = out[i - 100].c, &b = out[i].c, &f = out[i + 100].c;
+      float d = f.position[DOWN] - a.position[DOWN];
+      if( is_finite( d) && fabs( d) < 200.0f && is_finite( b.speed[DOWN]))
+	correlation += d * b.speed[DOWN];
+    }
+  bool climb_rate = correlation < 0.0;
+  printf ("*.f%u (2021): vertical GNSS velocity logged as %s, fix type %s\n", record_words,
+	  climb_rate ? "climb rate (negated)" : "down", logged_fix ? "logged" : "from the coordinates");
+
+  int32_t nano = -1; // of the last epoch
+  unsigned epoch_in_second = 0;
+  uint8_t epoch_second = 0xff;
+  unsigned epochs = 0, fixes = 0, headings = 0;
+  for( size_t i = 0; i < out.size(); ++i)
+    {
+      legacy_coordinates_t &c = out[i].c;
+      const legacy_coordinates_t &before = out[i > 0 ? i - 1 : 0].c; // not yet modified: sign changes below only
+      bool new_epoch = i == 0
+	  || memcmp( (const void *)&c.position, (const void *)&before.position, sizeof( float3vector)) != 0
+	  || memcmp( (const void *)&c.speed, (const void *)&before.speed, sizeof( float3vector)) != 0;
+      bool fix = plausible_vector( c.position, 1e6f) && plausible_vector( c.speed, 150.0f)
+	  && ( c.latitude != 0.0 || c.longitude != 0.0);
+      if( logged_fix) // 2022-02-22 .. 2022-03-10 the u-blox fix type (3 = 3D) was logged here
+	fix = fix && ( c.sat_fix_type & SAT_FIX);
+      float length2 = SQR( c.relPosNED[0]) + SQR( c.relPosNED[1]) + SQR( c.relPosNED[2]);
+      bool heading = fix && plausible_vector( c.relPosNED, 2.0f) && length2 > 0.81f && length2 < 1.21f
+	  && in_range( c.relPosHeading, -7.0f, 7.0f);
+      c.sat_fix_type = ( fix ? SAT_FIX : SAT_FIX_NONE) | ( heading ? SAT_HEADING : 0);
+      if( not logged_fix)
+	{
+	  if( new_epoch)
+	    {
+	      if( c.second != epoch_second)
+		{
+		  epoch_second = c.second;
+		  epoch_in_second = 0;
+		}
+	      else if( epoch_in_second < 9)
+		++epoch_in_second;
+	      int32_t new_nano = (int32_t)epoch_in_second * 100000000;
+	      if( new_nano == nano) // the converter detects an epoch by a change of nano
+		++new_nano;
+	      nano = new_nano;
+	    }
+	  c.nano = nano;
+	}
+      if( new_epoch)
+	{
+	  ++epochs;
+	  if( c.sat_fix_type & SAT_FIX)
+	    ++fixes;
+	  if( c.sat_fix_type & SAT_HEADING)
+	    ++headings;
+	}
+    }
+  if( climb_rate)
+    for( legacy_observations_type &o : out)
+      if( is_finite( o.c.speed[DOWN]))
+	o.c.speed[DOWN] = -o.c.speed[DOWN];
+  printf ("*.f%u (2021): %u GNSS epochs (%u with fix, %u with D-GNSS heading)\n",
+	  record_words, epochs, fixes, headings);
+}
+
 //! one output file: samples [first, end), takeoff and landing sample (both 0 if no flight)
 typedef struct
 {
@@ -1013,8 +1236,8 @@ int main (int argc, char *argv[])
     }
   if ((argc != 2))
     {
-      printf ("usage: %s [-a] infile.f37 | infile.f50 | infile.BIN | infile.FLG | infile.lrsx\n"
-	      "*.f37, *.f50, *.BIN (2019), *.FLG (2020): writes infile.lrsx, reads infile.EEPROM or infile.f50.EEPROM (configuration, firmware and hardware ID)\n"
+      printf ("usage: %s [-a] infile.f37 | infile.f46 | infile.f48 | infile.f50 | infile.f94 | infile.f99 | infile.BIN | infile.FLG | infile.lrsx\n"
+	      "*.f37, *.f50, *.f46 .. *.f99 (2021), *.BIN (2019), *.FLG (2020): writes infile.lrsx, reads infile.EEPROM or infile.fNN.EEPROM (configuration, firmware and hardware ID)\n"
 	      "*.lrsx (format version 1 or 2): writes infile_v2.lrsx in the present format\n"
 	      "data earlier than %u s before the takeoff and later than %u s after the landing are dropped,\n"
 	      "-a: keep all data\n", argv[0], TRIM_MARGIN_S, TRIM_MARGIN_S);
@@ -1033,10 +1256,11 @@ int main (int argc, char *argv[])
   bool lrsx_format = extension != 0 && strcmp (extension, ".lrsx") == 0;
   bool bin2019_format = extension != 0 && ( strcmp (extension, ".BIN") == 0 || strcmp (extension, ".bin") == 0);
   bool flg2020_format = extension != 0 && ( strcmp (extension, ".FLG") == 0 || strcmp (extension, ".flg") == 0);
+  const unsigned words_2021 = extension != 0 ? format_2021_words( extension) : 0;
   if (extension == 0 || ( strcmp (extension, ".f37") != 0 && not f50_format && not lrsx_format && not bin2019_format
-      && not flg2020_format))
+      && not flg2020_format && words_2021 == 0))
     {
-      cout << "Invalid file extension, expecting .f37, .f50, .BIN, .FLG or .lrsx\n";
+      cout << "Invalid file extension, expecting .f37, .f46, .f48, .f50, .f94, .f99, .BIN, .FLG or .lrsx\n";
       return -1;
     }
   *extension = 0;
@@ -1069,7 +1293,7 @@ int main (int argc, char *argv[])
   streampos size = file.tellg ();
   unsigned records = size / record_size;
   char *in_data;
-  if( bin2019_format || flg2020_format) // -> *.f37 samples
+  if( bin2019_format || flg2020_format || words_2021 != 0) // -> *.f37 samples
     {
       size_t size_words = (size_t)size / sizeof( uint32_t);
       uint32_t *words = new uint32_t[size_words + 1];
@@ -1077,7 +1301,10 @@ int main (int argc, char *argv[])
       file.read ( (char *)words, size_words * sizeof( uint32_t));
       file.close ();
       std::vector <legacy_observations_type> f37_samples;
-      convert_prototype( words, size_words, flg2020_format, f37_samples);
+      if( words_2021 != 0)
+	convert_2021( words, size_words, words_2021, f37_samples);
+      else
+	convert_prototype( words, size_words, flg2020_format, f37_samples);
       delete[] words;
       records = (unsigned)f37_samples.size();
       in_data = new char[records * sizeof( legacy_observations_type) + 1];
